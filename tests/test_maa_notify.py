@@ -14,6 +14,8 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -78,6 +80,142 @@ class TestRunStartSignal(unittest.TestCase):
         self.assertTrue(mn.is_run_start_message("开始任务：开始唤醒"))
         self.assertTrue(mn.is_run_start_message("StartTasksFailed: connectFailed"))
         self.assertTrue(mn.is_run_start_message("任务已全部完成！") is False)
+
+
+class TestUpdateEvents(unittest.TestCase):
+    def test_resource_update_is_detected(self):
+        update = mn.parse_update_event(
+            ev("2026-11-28 06:57:08", "发现新资源版本：2026-11-27 11:30:55.000")
+        )
+        self.assertIsNotNone(update)
+        assert update is not None
+        self.assertEqual(update.kind, "resource")
+        self.assertEqual(update.version, "2026-11-27 11:30:55.000")
+        self.assertEqual(update.key, "resource:2026-11-27 11:30:55.000")
+
+    def test_resource_current_version_is_not_an_update(self):
+        for message in (
+            "资源已是最新版本",
+            "外部资源版本：雪山降临1101 更新时间：2026-11-27 11:30:55.000",
+            "无法检查资源更新: 似乎已断开与互联网的连接。",
+        ):
+            self.assertIsNone(mn.parse_update_event(ev("2026-11-28 06:57:08", message)))
+
+    def test_app_update_is_detected(self):
+        update = mn.parse_update_event(
+            ev("2026-12-01 10:00:00", "发现新版本：v6.24.0")
+        )
+        self.assertIsNotNone(update)
+        assert update is not None
+        self.assertEqual(update.kind, "app")
+        self.assertEqual(update.version, "v6.24.0")
+        self.assertEqual(update.key, "app:v6.24.0")
+
+    def test_app_update_from_version_log(self):
+        update = mn.parse_update_event(
+            ev("2026-12-01 10:00:00", "MAA 已更新至版本 v6.24.0")
+        )
+        self.assertIsNotNone(update)
+        assert update is not None
+        self.assertEqual(update.version, "v6.24.0")
+
+    def test_playcover_latest_version_is_not_an_app_update(self):
+        self.assertIsNone(
+            mn.parse_update_event(
+                ev(
+                    "2026-12-01 10:00:00",
+                    "如果长时间连接不上或出错，请尝试下载使用“文件” > “PlayCover链接…”中的最新版本",
+                )
+            )
+        )
+
+    def test_read_maa_version_from_asst_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "asst.log"
+            path.write_text(
+                "[2026-12-01 06:57:04.143][TRC][Px29062][Tx37809] MaaCore Process Start\n"
+                "[2026-12-01 06:57:04.143][TRC][Px29062][Tx37809] Version v6.23.2\n",
+                encoding="utf-8",
+            )
+            cfg = mn.deep_merge(mn.DEFAULT_CONFIG, {})
+            cfg["maa"]["asst_log"] = str(path)
+            self.assertEqual(mn.read_maa_version(cfg), "v6.23.2")
+
+
+class TestUpdateNotification(unittest.TestCase):
+    def make_watcher(self):
+        cfg = mn.deep_merge(mn.DEFAULT_CONFIG, {})
+        cfg["notify"]["webhook"] = "https://example.invalid/hook"
+        watcher = object.__new__(mn.Watcher)
+        watcher.cfg = cfg
+        watcher.state = mn.default_state(dt("2026-12-01 00:00:00"))
+        watcher.active = None
+        watcher.dry_run = False
+        watcher.feishu_ready = True
+        watcher.tail = SimpleNamespace(offset=0, ident=None)
+        return watcher
+
+    def update(self):
+        return mn.UpdateEvent(
+            kind="resource",
+            version="2026-11-27 11:30:55.000",
+            detail="MAA 检测到可用的资源版本",
+            ts=dt("2026-12-01 10:00:00"),
+            source="发现新资源版本：2026-11-27 11:30:55.000",
+        )
+
+    def test_same_update_is_pushed_once(self):
+        watcher = self.make_watcher()
+        sent = []
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            mn, "STATE_PATH", Path(tmp) / "state.json"
+        ), mock.patch.object(
+            mn, "send_feishu", side_effect=lambda payload, cfg: sent.append(payload)
+        ):
+            watcher._handle_update(self.update(), dt("2026-12-01 10:00:01"))
+            watcher._handle_update(self.update(), dt("2026-12-01 10:00:02"))
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0]["card"]["header"]["template"], "blue")
+        self.assertEqual(watcher.state["handled_updates"][self.update().key], "sent")
+
+    def test_update_can_be_disabled(self):
+        watcher = self.make_watcher()
+        watcher.cfg["notify"]["notify_on_update"] = False
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            mn, "STATE_PATH", Path(tmp) / "state.json"
+        ), mock.patch.object(mn, "send_feishu") as send:
+            watcher._handle_update(self.update(), dt("2026-12-01 10:00:01"))
+        send.assert_not_called()
+        self.assertEqual(watcher.state["handled_updates"][self.update().key], "ignored")
+
+    def test_update_payload_generic(self):
+        cfg = mn.deep_merge(
+            mn.DEFAULT_CONFIG,
+            {"notify": {"provider": "generic", "webhook": "https://example.invalid/hook"}},
+        )
+        payload = mn.build_update_payload(self.update(), cfg)
+        self.assertEqual(payload["status"], "update")
+        self.assertEqual(payload["kind"], "resource")
+        self.assertIn("资源更新", payload["title"])
+
+    def test_maa_version_change_is_detected_from_asst_log(self):
+        watcher = self.make_watcher()
+        watcher.dry_run = True
+        watcher.maa_version = "v6.23.2"
+        watcher.state["maa_app_version"] = "v6.23.2"
+        line = (
+            "[2026-12-01 10:00:00.000][TRC][Px1][Tx1] Version v6.24.0\n"
+        )
+        watcher.asst_tail = SimpleNamespace(read_new=lambda: [line, line])
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            mn, "STATE_PATH", Path(tmp) / "state.json"
+        ):
+            watcher._check_maa_version(dt("2026-12-01 10:00:01"))
+        self.assertEqual(watcher.state["maa_app_version"], "v6.24.0")
+        self.assertEqual(
+            watcher.state["handled_updates"]["app:v6.24.0"], "dry_run"
+        )
+        self.assertEqual(watcher.state["last_update"]["kind"], "app")
 
 
 class TestTaskMapping(unittest.TestCase):
