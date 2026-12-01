@@ -132,6 +132,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "notify_on_success": True,
         "notify_on_partial": True,
         "notify_on_missed": True,
+        "notify_on_update": True,
     },
     "notify": {
         "provider": "feishu",
@@ -143,6 +144,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "notify_on_success": True,
         "notify_on_partial": True,
         "notify_on_missed": True,
+        "notify_on_update": True,
     },
     "maa": {
         "app_path": str(MAA_APP_PATH),
@@ -181,6 +183,36 @@ ASST_ERR_RE = re.compile(
 )
 SCREENSHOT_RE = re.compile(
     r"^(\d{4})\.(\d{2})\.(\d{2})-(\d{2})\.(\d{2})\.(\d{2})\.\d{3}_raw\.png$"
+)
+
+RESOURCE_UPDATE_RE = re.compile(r"发现新资源版本\s*[:：]\s*(?P<version>.+?)\s*$")
+MAA_VERSION_RE = re.compile(r"\bVersion\s+(?P<version>v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.]+)?)\b")
+APP_VERSION_RE = re.compile(r"v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.]+)?")
+APP_UPDATE_HINTS = (
+    "发现 MAA 新版本",
+    "发现MAA新版本",
+    "发现新版本",
+    "MAA 有新版本",
+    "MAA有新版本",
+    "MAA 新版本",
+    "MAA新版本",
+    "MAA 已更新",
+    "MAA已更新",
+    "新版本 MAA",
+    "新版本MAA",
+    "MAA update available",
+    "A new version of MAA",
+)
+APP_UPDATE_SKIP = (
+    "资源",
+    "PlayCover",
+    "关卡",
+    "模板",
+    "干员",
+    "皮肤",
+    "活动",
+    "数据",
+    "素材",
 )
 
 log = logging.getLogger("maa-notify")
@@ -223,6 +255,7 @@ def load_config(path: Path) -> Dict[str, Any]:
             "notify_on_success": legacy.get("notify_on_success", True),
             "notify_on_partial": legacy.get("notify_on_partial", True),
             "notify_on_missed": legacy.get("notify_on_missed", True),
+            "notify_on_update": legacy.get("notify_on_update", True),
         }
     return deep_merge(DEFAULT_CONFIG, raw)
 
@@ -859,6 +892,102 @@ def is_run_start_message(message: str) -> bool:
         or "连接失败" in message
         or "不支持此版本PlayCover" in message
     )
+
+
+@dataclass
+class UpdateEvent:
+    """一条独立的更新提醒，不隶属于某次任务运行。"""
+
+    kind: str  # resource / app
+    version: str
+    detail: str
+    ts: datetime
+    source: str
+
+    @property
+    def title(self) -> str:
+        return "MAA 资源更新" if self.kind == "resource" else "MAA 版本更新"
+
+    @property
+    def key(self) -> str:
+        if self.version:
+            return "%s:%s" % (self.kind, self.version)
+        # 没有版本号时按日志原文去重，避免同一行反复推送。
+        digest = hashlib.sha1(self.source.encode("utf-8")).hexdigest()[:12]
+        return "%s:%s" % (self.kind, digest)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "kind": self.kind,
+            "title": self.title,
+            "version": self.version,
+            "detail": self.detail,
+            "time": self.ts.strftime("%Y-%m-%d %H:%M:%S"),
+            "source": self.source,
+        }
+
+
+def _clean_version(value: str) -> str:
+    return value.strip().strip("。；;，,").strip()
+
+
+def _normalize_app_version(value: str) -> str:
+    value = _clean_version(value)
+    if value and not value.lower().startswith("v"):
+        return "v" + value
+    return value
+
+
+def parse_update_event(event: GuiEvent) -> Optional[UpdateEvent]:
+    """识别 gui.log 里的资源更新 / MAA 应用更新。
+
+    只识别“确实有更新”的日志：
+    - 资源：``发现新资源版本：...``
+    - MAA：``发现新版本：v6.24.0``、``MAA 已更新至版本 ...``
+    """
+    message = event.message.strip()
+    if not message:
+        return None
+
+    match = RESOURCE_UPDATE_RE.search(message)
+    if match:
+        version = _clean_version(match.group("version"))
+        return UpdateEvent(
+            kind="resource",
+            version=version,
+            detail="MAA 检测到可用的资源版本：%s" % (version or "未知"),
+            ts=event.ts,
+            source=message,
+        )
+
+    if any(term in message for term in APP_UPDATE_SKIP):
+        return None
+    if not any(hint.lower() in message.lower() for hint in APP_UPDATE_HINTS):
+        return None
+
+    match = APP_VERSION_RE.search(message)
+    version = _normalize_app_version(match.group(0)) if match else ""
+    if version:
+        detail = "MAA 检测到新版本：%s" % version
+    else:
+        detail = "MAA 检测到版本更新"
+    return UpdateEvent(
+        kind="app",
+        version=version,
+        detail=detail,
+        ts=event.ts,
+        source=message,
+    )
+
+
+def read_maa_version(cfg: Dict[str, Any]) -> str:
+    """从 asst.log 的 ``Version v6.23.2`` 行读取当前 MAA 版本。"""
+    path = expand_path(cfg["maa"]["asst_log"])
+    for line in reversed(read_tail_lines(path, max_bytes=2_000_000)):
+        match = MAA_VERSION_RE.search(line)
+        if match:
+            return _normalize_app_version(match.group("version"))
+    return ""
 
 
 def read_all_lines(path: Path) -> List[str]:
@@ -1543,7 +1672,12 @@ def get_notify(cfg: Dict[str, Any]) -> Dict[str, Any]:
 
     toggle_source = notify if any(
         key in notify
-        for key in ("notify_on_success", "notify_on_partial", "notify_on_missed")
+        for key in (
+            "notify_on_success",
+            "notify_on_partial",
+            "notify_on_missed",
+            "notify_on_update",
+        )
     ) else feishu
 
     return {
@@ -1556,6 +1690,7 @@ def get_notify(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "notify_on_success": bool(toggle_source.get("notify_on_success", True)),
         "notify_on_partial": bool(toggle_source.get("notify_on_partial", True)),
         "notify_on_missed": bool(toggle_source.get("notify_on_missed", True)),
+        "notify_on_update": bool(toggle_source.get("notify_on_update", True)),
     }
 
 
@@ -1581,6 +1716,100 @@ def report_headline(report: Dict[str, Any]) -> str:
 
 def build_text_report(report: Dict[str, Any]) -> str:
     return report_to_text(report)
+
+
+def update_to_text(update: UpdateEvent) -> str:
+    lines = ["🔔 %s" % update.title]
+    if update.version:
+        lines.append("版本：%s" % update.version)
+    lines.append("时间：%s" % update.ts.strftime("%Y-%m-%d %H:%M:%S"))
+    if update.kind == "resource":
+        lines.append("说明：MAA 已检测到新的资源版本，建议打开 MAA 更新资源。")
+    else:
+        lines.append("说明：MAA 已有新版本，建议打开 MAA 检查更新。")
+    lines.append("日志：%s" % update.source)
+    return "\n".join(lines)
+
+
+def build_update_payload(update: UpdateEvent, cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """构建更新提醒消息体，复用当前消息机器人配置。"""
+    notify = get_notify(cfg)
+    provider = notify["provider"]
+    title = "🔔 %s" % update.title
+    text = update_to_text(update)
+
+    if provider == "feishu":
+        template = "blue" if update.kind == "resource" else "purple"
+        keyword = str(notify["keyword"] or "").strip()
+        content = "\n".join(
+            [
+                "**类型**：%s" % ("资源更新" if update.kind == "resource" else "版本更新"),
+                "**版本**：%s" % (update.version or "未识别"),
+                "**检测时间**：%s" % update.ts.strftime("%Y-%m-%d %H:%M:%S"),
+                "",
+                update.detail,
+            ]
+        )
+        if keyword and keyword not in content and keyword not in title:
+            content += "\n\n" + keyword
+
+        note = "MAA 状态监控 · %s" % datetime.now().strftime("%Y-%m-%d %H:%M")
+        return {
+            "msg_type": "interactive",
+            "card": {
+                "config": {"wide_screen_mode": True},
+                "header": {
+                    "template": template,
+                    "title": {"tag": "plain_text", "content": title},
+                },
+                "elements": [
+                    {"tag": "div", "text": {"tag": "lark_md", "content": content}},
+                    {"tag": "hr"},
+                    {
+                        "tag": "note",
+                        "elements": [{"tag": "plain_text", "content": note}],
+                    },
+                ],
+            },
+        }
+
+    if provider == "bark":
+        return {"title": title, "body": text, "group": "MAA"}
+
+    if provider == "dingtalk":
+        return {
+            "msgtype": "markdown",
+            "markdown": {"title": title, "text": text},
+        }
+
+    if provider == "wecom":
+        return {"msgtype": "markdown", "markdown": {"content": text}}
+
+    template = str(notify.get("body_template") or "").strip()
+    if template:
+        rendered = (
+            template.replace("{{title}}", json.dumps(title, ensure_ascii=False)[1:-1])
+            .replace("{{content}}", json.dumps(text, ensure_ascii=False)[1:-1])
+            .replace("{{status}}", "update")
+            .replace("{{slot}}", update.ts.strftime("%H:%M"))
+            .replace("{{report_json}}", json.dumps(update.to_dict(), ensure_ascii=False))
+        )
+        try:
+            parsed = json.loads(rendered)
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            log.warning("notify.body_template 不是合法 JSON，回退到默认 JSON")
+
+    return {
+        "title": title,
+        "content": text,
+        "status": "update",
+        "kind": update.kind,
+        "version": update.version,
+        "date": update.ts.strftime("%Y-%m-%d"),
+        "update": update.to_dict(),
+    }
 
 
 def build_feishu_payload(report: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -1823,9 +2052,12 @@ def default_state(now: datetime) -> Dict[str, Any]:
         "gui_offset": 0,
         "gui_ident": None,
         "handled_slots": {},
+        "handled_updates": {},
         "active": None,
         "pending": [],
         "last_run": None,
+        "last_update": None,
+        "maa_app_version": "",
     }
 
 
@@ -1874,6 +2106,8 @@ class Watcher:
         self.state = load_state(STATE_PATH, datetime.now())
         self.installed_at = parse_iso(self.state.get("installed_at")) or datetime.now()
         self.tail = GuiTail(expand_path(cfg["maa"]["gui_log"]))
+        self.asst_tail = GuiTail(expand_path(cfg["maa"]["asst_log"]))
+        self.maa_version = str(self.state.get("maa_app_version") or "")
         self.reason_finder = ReasonFinder(cfg)
         self.access_ok, self.access_path, self.access_error = check_maa_access(cfg)
         self.last_access_check = 0.0
@@ -1904,6 +2138,8 @@ class Watcher:
             self.installed_at = now
             self._mark_past_slots_ignored(now)
             self.tail.seek_end()
+            self.asst_tail.seek_end()
+            self._init_maa_version(now)
             save_state(STATE_PATH, self.state, None, self.tail)
             log.info("首次启动，已跳过今天此前的时段")
             return
@@ -1927,7 +2163,33 @@ class Watcher:
             self.tail.seek_end()
         else:
             log.info("从日志接管运行中的任务：%s", self.active.slot_key)
+        self.asst_tail.seek_end()
+        self._init_maa_version(now)
         save_state(STATE_PATH, self.state, self.active, self.tail)
+
+    def _init_maa_version(self, now: datetime) -> None:
+        """记录 MAA 版本基线；跨版本升级时补发一次更新提醒。"""
+        current = read_maa_version(self.cfg)
+        previous = str(self.state.get("maa_app_version") or "")
+        if not current:
+            self.maa_version = previous
+            return
+        self.maa_version = current
+        if not previous:
+            self.state["maa_app_version"] = current
+            return
+        if current == previous:
+            return
+
+        self.state["maa_app_version"] = current
+        update = UpdateEvent(
+            kind="app",
+            version=current,
+            detail="MAA 已从 %s 更新到 %s" % (previous, current),
+            ts=now,
+            source="asst.log: Version %s" % current,
+        )
+        self._handle_update(update, now)
 
     def _mark_past_slots_ignored(self, now: datetime) -> None:
         handled = self.state.setdefault("handled_slots", {})
@@ -2081,6 +2343,7 @@ class Watcher:
             event = parse_gui_line(line)
             if event:
                 self._dispatch(event, now)
+        self._check_maa_version(now)
 
         self._check_active(now)
         self._check_pending_quit(now)
@@ -2089,6 +2352,15 @@ class Watcher:
         self._save_if_due(now)
 
     def _dispatch(self, event: GuiEvent, now: datetime) -> None:
+        # 更新提醒独立于任务运行；先处理，避免被当成运行开始或塞进 active。
+        if event.ts >= self.installed_at - timedelta(minutes=1) and (
+            now - event.ts <= timedelta(days=7)
+        ):
+            update = parse_update_event(event)
+            if update:
+                self._handle_update(update, now)
+                return
+
         if self.active is None:
             if not is_run_start_message(event.message):
                 return
@@ -2107,6 +2379,28 @@ class Watcher:
             log.info("检测到运行开始：%s", slot_key)
 
         self.active.handle_event(event, self.reason_finder)
+
+    def _check_maa_version(self, now: datetime) -> None:
+        for line in self.asst_tail.read_new():
+            match = MAA_VERSION_RE.search(line)
+            if not match:
+                continue
+            version = _normalize_app_version(match.group("version"))
+            if not version or version == self.maa_version:
+                continue
+            previous = self.maa_version or str(self.state.get("maa_app_version") or "")
+            self.maa_version = version
+            self.state["maa_app_version"] = version
+            if not previous:
+                continue
+            update = UpdateEvent(
+                kind="app",
+                version=version,
+                detail="MAA 已从 %s 更新到 %s" % (previous, version),
+                ts=now,
+                source=line.strip(),
+            )
+            self._handle_update(update, now)
 
     def _heartbeat(self) -> Optional[datetime]:
         latest: Optional[datetime] = None
@@ -2299,6 +2593,48 @@ class Watcher:
 
     # -- 结束与推送 --------------------------------------------------------
 
+    def _handle_update(self, update: UpdateEvent, now: datetime) -> None:
+        handled = self.state.setdefault("handled_updates", {})
+        key = update.key
+        if key in handled:
+            log.debug("更新提醒已处理过，跳过：%s", key)
+            return
+
+        log.info(
+            "检测到更新提醒：%s %s（%s）",
+            update.title,
+            update.version or "",
+            update.source,
+        )
+        self.state["last_update"] = update.to_dict()
+
+        if not self._should_notify_update():
+            handled[key] = "ignored"
+        else:
+            payload = build_update_payload(update, self.cfg)
+            if self.dry_run:
+                log.info("dry-run 更新提醒：%s", json.dumps(payload, ensure_ascii=False))
+                handled[key] = "dry_run"
+            else:
+                try:
+                    send_feishu(payload, self.cfg)
+                    handled[key] = "sent"
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("更新提醒推送失败，进入待发送队列：%s", exc)
+                    self._enqueue_pending(key, payload, bucket="handled_updates")
+                    handled[key] = "pending"
+
+        # 只保留最近 50 条，避免 state.json 无限增长。
+        for old_key in list(handled)[:-50]:
+            handled.pop(old_key, None)
+        save_state(STATE_PATH, self.state, self.active, self.tail)
+
+    def _should_notify_update(self) -> bool:
+        if not self.feishu_ready:
+            log.info("未配置消息机器人，跳过更新提醒；更新仍会写入状态")
+            return False
+        return bool(get_notify(self.cfg).get("notify_on_update", True))
+
     def _finalize(self, run: Run, now: datetime) -> None:
         if run.end_time is None:
             run.end_time = run.last_activity or now
@@ -2373,13 +2709,16 @@ class Watcher:
             return bool(notify.get("notify_on_missed", True))
         return True
 
-    def _enqueue_pending(self, key: str, payload: Dict[str, Any]) -> None:
+    def _enqueue_pending(
+        self, key: str, payload: Dict[str, Any], bucket: str = "handled_slots"
+    ) -> None:
         pending = self.state.setdefault("pending", [])
         pending.append(
             {
                 "slot_key": key,
                 "created": iso(datetime.now()),
                 "payload": payload,
+                "bucket": bucket,
             }
         )
         del pending[:-20]
@@ -2398,8 +2737,9 @@ class Watcher:
             try:
                 send_feishu(item["payload"], self.cfg)
                 key = item.get("slot_key", "")
+                bucket = item.get("bucket") or "handled_slots"
                 if key:
-                    self.state.setdefault("handled_slots", {})[key] = "sent"
+                    self.state.setdefault(bucket, {})[key] = "sent"
                 log.info("补发待发送消息成功：%s", key)
             except Exception as exc:  # noqa: BLE001
                 log.warning("补发失败，保留在队列：%s", exc)

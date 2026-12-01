@@ -8,7 +8,8 @@
     "body_template": "",
     "notify_on_success": true,
     "notify_on_partial": true,
-    "notify_on_missed": true
+    "notify_on_missed": true,
+    "notify_on_update": true
   },
   "maa": {
     "app_path": "/Applications/MAA.app",

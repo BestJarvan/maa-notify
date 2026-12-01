@@ -9,7 +9,7 @@
 
 <p>
   <img alt="macOS" src="https://img.shields.io/badge/macOS-13%2B-111111?logo=apple&logoColor=white">
-  <img alt="版本" src="https://img.shields.io/badge/版本-1.0.1-2ea44f">
+  <img alt="版本" src="https://img.shields.io/badge/版本-1.1.0-2ea44f">
   <img alt="License" src="https://img.shields.io/badge/License-MIT-blue">
   <a href="https://github.com/BestJarvan/maa-notify/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/BestJarvan/maa-notify?label=release"></a>
   <a href="https://github.com/BestJarvan/maa-notify/actions/workflows/pr-review.yml"><img alt="PR 审核" src="https://github.com/BestJarvan/maa-notify/actions/workflows/pr-review.yml/badge.svg?branch=main"></a>
@@ -65,6 +65,7 @@ MaaNotify 补的是这一段：
 | 失败原因 | 尽量从 `asst.log` 中提取，例如关卡识别失败 |
 | 菜单栏常驻 | 当前状态、上次结果、监控定时 |
 | 消息机器人 | 飞书 / Lark、通用 Webhook、Bark、钉钉、企业微信 |
+| 更新提醒 | MAA 版本变化、发现新资源版本时各推送一次 |
 | 消息可选 | 不填机器人也能监控，只是不发送通知 |
 | 自动启停 MAA | 任务前启动、结束后退出，可设置提前量和退出延迟 |
 | 登录自启 | 开机登录桌面后自动运行 MaaNotify |
@@ -75,7 +76,7 @@ MaaNotify 补的是这一段：
 
 ### 方式一：DMG（推荐）
 
-1. 打开 [Releases](https://github.com/BestJarvan/maa-notify/releases/latest)，下载 `MaaNotify-1.0.1.dmg`
+1. 打开 [Releases](https://github.com/BestJarvan/maa-notify/releases/latest)，下载 `MaaNotify-1.1.0.dmg`
 2. 双击挂载 DMG
 3. 双击 `安装.command`
 4. 按提示完成安装，菜单栏会出现 MaaNotify 图标
@@ -84,10 +85,10 @@ MaaNotify 补的是这一段：
 
 ### 方式二：ZIP
 
-下载 `MaaNotify-1.0.1.zip`，解压后运行：
+下载 `MaaNotify-1.1.0.zip`，解压后运行：
 
 ```bash
-cd MaaNotify-1.0.1
+cd MaaNotify-1.1.0
 ./install_menuapp.sh
 ```
 
@@ -114,7 +115,7 @@ Webhook 默认固定显示 10 个圆点，点小眼睛或字段本身可以查�
 | 类型 | 说明 |
 |---|---|
 | 飞书 / Lark | 交互卡片，支持签名和关键词 |
-| 通用 Webhook | POST JSON，包含 `title`、`content`、`status`、`slot`、`report` |
+| 通用 Webhook | POST JSON，包含 `title`、`content`、`status`、`slot`、`report`；更新提醒带 `status=update`、`kind`、`version`、`update` |
 | Bark | 使用 Bark `/push` 接口 |
 | 钉钉 | Markdown 消息，支持加签 |
 | 企业微信 | Markdown 消息 |
@@ -122,8 +123,20 @@ Webhook 默认固定显示 10 个圆点，点小眼睛或字段本身可以查�
 机器人是**可选**的：
 
 - 不填：正常监控、菜单状态、历史记录都可用；
-- 填了：在任务结束或漏跑时发送通知；
+- 填了：在任务结束、漏跑、MAA 版本变化或发现新资源版本时发送通知；
+- 同一个 MAA 版本或资源版本只推送一次；
 - 不需要推送时，留空即可。
+
+更新提醒的识别方式：
+
+- **资源更新**：`gui.log` 出现 `发现新资源版本：...`；
+- **MAA 版本更新**：`asst.log` 的 `Version v6.x.x` 发生变化。
+
+如果不想收更新提醒，在 `config.json` 的 `notify` 中设置：
+
+```json
+"notify_on_update": false
+```
 
 ## 工作方式
 
@@ -235,7 +248,7 @@ tail -30 "$HOME/Library/Application Support/MaaNotify/menuapp/launchd.err.log"
 ```text
 maa-notify/
 ├── maa_notify.py                 # 解析、状态机、通知、CLI
-├── VERSION                       # 版本号，当前 1.0.1
+├── VERSION                       # 版本号，当前 1.1.0
 ├── config.example.json
 ├── install_menuapp.sh            # ZIP 安装脚本
 ├── 安装.command                   # DMG 双击安装入口
@@ -299,11 +312,12 @@ open build/MaaNotify.app
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 ```
 
-当前 29 个测试，覆盖：
+当前 39 个测试，覆盖：
 
 - 同名刷理智任务映射；
 - 重试、失败、取消、超时；
 - 资源更新不触发运行开始；
+- MAA 版本 / 资源更新提醒与去重；
 - 自动启动时间窗；
 - 自动退出状态；
 - 多消息机器人 payload；
@@ -319,10 +333,10 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 产物：
 
 ```text
-dist/MaaNotify-1.0.1.zip
-dist/MaaNotify-1.0.1.zip.sha256
-dist/MaaNotify-1.0.1.dmg
-dist/MaaNotify-1.0.1.dmg.sha256
+dist/MaaNotify-1.1.0.zip
+dist/MaaNotify-1.1.0.zip.sha256
+dist/MaaNotify-1.1.0.dmg
+dist/MaaNotify-1.1.0.dmg.sha256
 ```
 
 两种包内容一致：
@@ -426,7 +440,7 @@ PR
 
 ```bash
 cat VERSION
-# 1.0.1
+# 1.1.0
 ```
 
 PR 合并到 `main` 后，`.github/workflows/release.yml` 会：
