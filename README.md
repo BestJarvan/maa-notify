@@ -9,7 +9,7 @@
 
 <p>
   <img alt="macOS" src="https://img.shields.io/badge/macOS-13%2B-111111?logo=apple&logoColor=white">
-  <img alt="版本" src="https://img.shields.io/badge/版本-1.1.0-2ea44f">
+  <img alt="版本" src="https://img.shields.io/badge/版本-1.2.0-2ea44f">
   <img alt="License" src="https://img.shields.io/badge/License-MIT-blue">
   <a href="https://github.com/BestJarvan/maa-notify/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/BestJarvan/maa-notify?label=release"></a>
   <a href="https://github.com/BestJarvan/maa-notify/actions/workflows/pr-review.yml"><img alt="PR 审核" src="https://github.com/BestJarvan/maa-notify/actions/workflows/pr-review.yml/badge.svg?branch=main"></a>
@@ -64,10 +64,12 @@ MaaNotify 补的是这一段：
 | 逐任务结果 | 成功、失败、重试后恢复、未执行、超时、取消 |
 | 失败原因 | 尽量从 `asst.log` 中提取，例如关卡识别失败 |
 | 菜单栏常驻 | 当前状态、上次结果、监控定时 |
+| 终末地 | 监控 MaaEnd（MXU）运行，可与 MAA 单开或同时监控 |
 | 消息机器人 | 飞书 / Lark、通用 Webhook、Bark、钉钉、企业微信 |
 | 更新提醒 | MAA 版本变化、发现新资源版本时各推送一次 |
 | 消息可选 | 不填机器人也能监控，只是不发送通知 |
 | 自动启停 MAA | 任务前启动、结束后退出，可设置提前量和退出延迟 |
+| 屏幕唤醒 | 到点前唤醒显示器、运行期间保持唤醒，避免锁屏/黑屏导致任务失败 |
 | 登录自启 | 开机登录桌面后自动运行 MaaNotify |
 | 目录可修改 | 默认 MAA Data 目录，可手动改路径或重新选择 |
 | 本地优先 | Webhook 和配置只保存在本机，不上传 |
@@ -76,7 +78,7 @@ MaaNotify 补的是这一段：
 
 ### 方式一：DMG（推荐）
 
-1. 打开 [Releases](https://github.com/BestJarvan/maa-notify/releases/latest)，下载 `MaaNotify-1.1.0.dmg`
+1. 打开 [Releases](https://github.com/BestJarvan/maa-notify/releases/latest)，下载 `MaaNotify-1.2.0.dmg`
 2. 双击挂载 DMG
 3. 双击 `安装.command`
 4. 按提示完成安装，菜单栏会出现 MaaNotify 图标
@@ -85,10 +87,10 @@ MaaNotify 补的是这一段：
 
 ### 方式二：ZIP
 
-下载 `MaaNotify-1.1.0.zip`，解压后运行：
+下载 `MaaNotify-1.2.0.zip`，解压后运行：
 
 ```bash
-cd MaaNotify-1.1.0
+cd MaaNotify-1.2.0
 ./install_menuapp.sh
 ```
 
@@ -138,6 +140,68 @@ Webhook 默认固定显示 10 个圆点，点小眼睛或字段本身可以查�
 "notify_on_update": false
 ```
 
+## 终末地（MaaEnd）
+
+除了 MAA，也可以监控终末地助手 **MaaEnd**（MaaFramework + MXU，v3.3.0 实测）。它和 MAA 可以单开，也可以同时监控。
+
+`config.json`：
+
+```json
+{
+  "projects": ["maa", "maaend"],
+  "maaend": {
+    "app_path": "/Applications/MaaEnd.app",
+    "instance": "全套日常",
+    "start_mode": "launch",
+    "schedule_times": ["07:05"]
+  }
+}
+```
+
+- `projects`：要监控的项目，`["maa"]`、`["maaend"]` 或两个都放；
+- `instance`：MXU 里的实例名（设置里能看到，例如“全套日常”）；
+- `start_mode`：
+  - `launch`（默认）：到点前 `auto_start_lead_minutes` 分钟（默认 5）拉起 MaaEnd，但**不直接开始任务**；真正执行仍由 MaaEnd 的应用内定时在整点触发——和 MAA 的行为一致；
+  - `monitor`：完全不拉起，适合 MaaEnd 常驻/开机自启的场景。
+- `schedule_times`：MaaNotify 的定时（漏跑提醒、屏幕唤醒、提前量都以它为准）。
+
+> 手动在 MaaEnd 里开始的运行默认不推送；把 `policy.notify_manual_runs` 设为 `true` 后，任意实例的手动运行也会生成报告（`MXU_KILLPROC` 这类内部任务不会出现在报告里）。
+>
+> `launch` 模式必须把定时同步到 MaaEnd，否则应用被提前打开后不会自己开始任务。设置里点“同步到 MaaEnd…”会自动退出 MaaEnd、写入实例的“定时执行”策略、再重新打开；也可以命令行：
+>
+> ```bash
+> python3 maa_notify.py --config config.json sync-maaend-schedule \
+>   --times "07:05,19:05" --instance "全套日常" --restart
+> ```
+>
+> 同步会覆盖名为 `MaaNotify` 的那条策略，保留其他策略。
+
+日志只读自：
+
+```text
+~/Library/Application Support/MXU/debug/
+```
+
+这个目录不是沙盒容器，Python 不需要“完全磁盘访问权限”。
+
+终末地同样有屏幕唤醒/防睡眠：到点前自动亮屏，运行期间保持唤醒，锁屏时会推送提醒。新增的 `wake` / `doctor` 命令对两个项目都生效。
+
+> **临时兜底**：MaaEnd 的“关闭游戏（PlayCover）”不会真正结束游戏进程。MaaNotify 在该任务报告完成后会再确认一次进程，仍在运行就强制结束，并在推送里注明。这是上游修复前的兜底，细节和删除清单见 [docs/maaend-upstream-workarounds.md](docs/maaend-upstream-workarounds.md)。
+
+当前限制：
+
+- 每个项目只监控一个实例；
+- 不提供失败截图，也没有“理智”字段；
+- 锁屏需要密码时程序无法代输密码，只能提前提醒；
+- 菜单栏 App 已支持双项目开关、实例选择和面板分项目显示。
+
+```bash
+python3 maa_notify.py --config config.json status
+python3 maa_notify.py --config config.json doctor
+python3 maa_notify.py --config config.json replay --project maaend \
+  --date 2026-12-03 --from "2026-12-03 07:04" --to "2026-12-03 08:10"
+```
+
 ## 工作方式
 
 ```text
@@ -168,7 +232,7 @@ MaaNotify 通过系统文件选择框获得 MAA Data 目录的访问权限，再
 
 在设置窗口里可以开启：
 
-- 定时前自动启动 MAA；
+- 定时前自动唤醒屏幕并启动 MAA；
 - 任务结束后自动退出 MAA；
 - 提前几分钟启动；
 - 报告发送后多少秒退出；
@@ -182,6 +246,28 @@ MaaNotify 通过系统文件选择框获得 MAA Data 目录的访问权限，再
 - MAA 长期常驻时，自动退出后下次任务再启动，也会触发 MAA 启动时的更新检查。
 
 睡眠唤醒尚未实现，已放入 [TODO](#todo)。
+
+### 屏幕唤醒
+
+定时点前 60 秒会自动唤醒显示器，并在运行期间挂一个 `caffeinate` assertion，防止屏幕再次睡眠。这解决的是“人不在电脑前、屏幕黑了，MAA 或 MaaEnd 截图全失败”的问题。
+
+```json
+"policy": {
+  "wake_screen": true,
+  "wake_lead_seconds": 60,
+  "keep_awake": true,
+  "keep_awake_max_minutes": 240
+}
+```
+
+手动检查/测试：
+
+```bash
+python3 maa_notify.py --config config.json wake
+python3 maa_notify.py --config config.json wake --test
+```
+
+注意：锁屏且要求密码时，程序无法代替你输入密码解锁；只能唤醒显示器并在报告里提示“屏幕已锁定”。系统已经进入睡眠时，后台进程不会执行，任何软件都唤不醒。
 
 ## 常见问题
 
@@ -212,6 +298,13 @@ tail -30 "$HOME/Library/Application Support/MaaNotify/menuapp/launchd.err.log"
 ```
 
 也可以在设置里手动修改路径，然后点“应用目录”。
+
+### 锁屏或显示器黑屏后任务全失败
+
+- 确认 `policy.wake_screen` 是 `true`；
+- 用 `python3 maa_notify.py --config config.json wake` 看当前屏幕/锁屏状态；
+- 如果显示“已锁定”，需要在“系统设置 → 锁定屏幕”里把“显示器关闭后要求密码”设为更长或关闭；
+- 屏幕能亮但游戏窗口不在前台时，仍可能识别失败，建议让 MAA/MaaEnd 保持前台运行。
 
 ### 自动启停不生效
 
@@ -248,7 +341,7 @@ tail -30 "$HOME/Library/Application Support/MaaNotify/menuapp/launchd.err.log"
 ```text
 maa-notify/
 ├── maa_notify.py                 # 解析、状态机、通知、CLI
-├── VERSION                       # 版本号，当前 1.1.0
+├── VERSION                       # 版本号，当前 1.2.0
 ├── config.example.json
 ├── install_menuapp.sh            # ZIP 安装脚本
 ├── 安装.command                   # DMG 双击安装入口
@@ -266,8 +359,13 @@ maa-notify/
 │   ├── build.sh                  # 编译 App
 │   └── package.sh                # 生成 zip + dmg
 ├── tests/
-│   └── test_maa_notify.py
+│   ├── test_maa_notify.py
+│   ├── test_maaend.py            # 终末地配置 / 日志解析
+│   └── test_maaend_watcher.py    # 终末地运行状态机 / 多项目
 ├── docs/
+│   ├── endfield-compat-plan.md   # 兼容方案与进度
+│   ├── maaend-log-notes.md       # MaaEnd 日志采样笔记
+│   ├── maaend-verify.md          # 终末地验证清单
 │   └── images/readme-hero.webp
 ├── README.md
 ├── CONTRIBUTING.md
@@ -312,16 +410,22 @@ open build/MaaNotify.app
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 ```
 
-当前 39 个测试，覆盖：
+当前 94 个测试，覆盖：
 
 - 同名刷理智任务映射；
 - 重试、失败、取消、超时；
 - 资源更新不触发运行开始；
 - MAA 版本 / 资源更新提醒与去重；
-- 自动启动时间窗；
-- 自动退出状态；
+- 自动启动时间窗与自动退出状态；
 - 多消息机器人 payload；
 - 定时数组；
+- 屏幕唤醒窗口、锁屏状态、caffeinate 生命周期；
+- 终末地：JSONC / locale 标签 / 实例与控制器开关；
+- 终末地：任务序列解析、内部任务过滤、事件去重、失败原因、启动失败、漏跑；
+- 多项目运行时与状态隔离；
+- PlayCover 关游戏兜底（仅在上游任务报告完成后触发）；
+- 定时同步到 MaaEnd（策略创建/更新、运行中退出重开、保留其他策略）；
+- 手动运行（`policy.notify_manual_runs`，支持任意实例，过滤 `MXU_` 内部任务）；
 - 真实日志回放（本机不存在时跳过）。
 
 ## 打包
@@ -333,10 +437,10 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 产物：
 
 ```text
-dist/MaaNotify-1.1.0.zip
-dist/MaaNotify-1.1.0.zip.sha256
-dist/MaaNotify-1.1.0.dmg
-dist/MaaNotify-1.1.0.dmg.sha256
+dist/MaaNotify-1.2.0.zip
+dist/MaaNotify-1.2.0.zip.sha256
+dist/MaaNotify-1.2.0.dmg
+dist/MaaNotify-1.2.0.dmg.sha256
 ```
 
 两种包内容一致：
@@ -440,7 +544,7 @@ PR
 
 ```bash
 cat VERSION
-# 1.1.0
+# 1.2.0
 ```
 
 PR 合并到 `main` 后，`.github/workflows/release.yml` 会：
@@ -453,9 +557,9 @@ PR 合并到 `main` 后，`.github/workflows/release.yml` 会：
 
 ## TODO
 
-- [ ] 任务前自动唤醒睡眠中的 Mac
-- [ ] 唤醒时间与 07:02 / 19:01 两个监控时段联动
-- [ ] 唤醒助手安装/卸载与设置面板状态展示
+- [x] 定时前唤醒显示器、运行期间保持唤醒（每个项目独立定时；锁屏无法代输密码）
+- [ ] 从系统睡眠中唤醒（需要 `pmset` / root，暂不支持）
+- [ ] 唤醒状态常驻展示（当前只提供“测试唤醒屏幕”按钮）
 - [ ] 增加第二个管理员后开启严格 PR 审批
 
 ## 贡献
