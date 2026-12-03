@@ -29,6 +29,12 @@ final class SettingsModel: ObservableObject {
     @Published var icon: String
     @Published var launchAtLogin: Bool
     @Published var scheduleTimes: [String]
+    @Published var maaEnabled: Bool
+    @Published var maaendEnabled: Bool
+    @Published var maaendInstance: String
+    @Published var maaendStartMode: String
+    @Published var maaendScheduleTimes: [String]
+    @Published var instances: [String]
     @Published var maaSchedule: String
     @Published var folderPath: String
     @Published var status: String
@@ -46,6 +52,12 @@ final class SettingsModel: ObservableObject {
         icon: String,
         launchAtLogin: Bool,
         scheduleTimes: [String],
+        maaEnabled: Bool,
+        maaendEnabled: Bool,
+        maaendInstance: String,
+        maaendStartMode: String,
+        maaendScheduleTimes: [String],
+        instances: [String],
         maaSchedule: String,
         folderPath: String,
         status: String
@@ -61,6 +73,12 @@ final class SettingsModel: ObservableObject {
         self.icon = icon
         self.launchAtLogin = launchAtLogin
         self.scheduleTimes = scheduleTimes
+        self.maaEnabled = maaEnabled
+        self.maaendEnabled = maaendEnabled
+        self.maaendInstance = maaendInstance
+        self.maaendStartMode = maaendStartMode
+        self.maaendScheduleTimes = maaendScheduleTimes
+        self.instances = instances
         self.maaSchedule = maaSchedule
         self.folderPath = folderPath
         self.status = status
@@ -73,7 +91,7 @@ final class SettingsModel: ObservableObject {
     }
 
     var needsSetup: Bool {
-        folderPath.isEmpty
+        maaEnabled && folderPath.isEmpty
     }
 }
 
@@ -82,6 +100,8 @@ struct SettingsActions {
     let test: () -> Void
     let chooseFolder: () -> Void
     let applyFolder: () -> Void
+    let testWake: () -> Void
+    let syncMaaEnd: () -> Void
     let readMAA: () -> Void
     let syncMAA: () -> Void
     let refreshSchedule: () -> Void
@@ -106,9 +126,13 @@ struct SettingsView: View {
                     } else if !model.isWebhookConfigured {
                         optionalNotificationBanner
                     }
+                    projectsCard
                     feishuCard
                     scheduleCard
-                    maaCard
+                    if model.maaEnabled {
+                        maaCard
+                    }
+                    maaEndCard
                     appearanceCard
                     HStack {
                         Text(model.status)
@@ -125,7 +149,7 @@ struct SettingsView: View {
             Divider()
             footer
         }
-        .frame(width: 600, height: 760)
+        .frame(width: 600, height: 820)
     }
 
     private var header: some View {
@@ -134,7 +158,7 @@ struct SettingsView: View {
                 .font(.title2)
                 .foregroundStyle(.tint)
             VStack(alignment: .leading, spacing: 3) {
-                Text("MAA 状态监控").font(.title2.bold())
+                Text("MAA / 终末地状态监控").font(.title2.bold())
                 Text("配置保存在本机，Webhook 不会上传。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -147,7 +171,11 @@ struct SettingsView: View {
     private var onboarding: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("开始监控").font(.headline)
-            step(1, "选择 MAA 的 Data 目录", done: !model.folderPath.isEmpty)
+            if model.maaEnabled {
+                step(1, "选择 MAA 的 Data 目录", done: !model.folderPath.isEmpty)
+            } else {
+                step(1, "确认终末地实例", done: !model.maaendInstance.isEmpty)
+            }
             step(2, "消息机器人（可选）", done: model.isWebhookConfigured)
             step(3, "需要推送时再发送测试消息", done: false)
             Text("不填机器人也能正常监控、记录历史和更新菜单，只是收不到推送。支持飞书 / 通用 Webhook / Bark / 钉钉 / 企业微信。")
@@ -184,6 +212,85 @@ struct SettingsView: View {
                 .foregroundStyle(done ? .green : .secondary)
             Text(text).font(.callout)
         }
+    }
+
+    private var projectsCard: some View {
+        card("监控项目") {
+            Toggle("MAA（明日方舟）", isOn: $model.maaEnabled)
+            Toggle("终末地（MaaEnd）", isOn: $model.maaendEnabled)
+            Text("可以只开一个，也可以同时监控。改动后点“保存并应用”会重启解析进程。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var maaEndCard: some View {
+        card("终末地（MaaEnd）") {
+            Text("日志直接读取 ~/Library/Application Support/MXU/debug，不需要完全磁盘访问权限。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Picker("监控实例", selection: $model.maaendInstance) {
+                if !model.instances.contains(model.maaendInstance) {
+                    Text(model.maaendInstance.isEmpty ? "未找到实例" : model.maaendInstance)
+                        .tag(model.maaendInstance)
+                }
+                ForEach(model.instances, id: \.self) { name in
+                    Text(name).tag(name)
+                }
+            }
+            .pickerStyle(.menu)
+
+            Picker("定时归属", selection: $model.maaendStartMode) {
+                Text("到点前拉起（推荐，需同步定时）").tag("launch")
+                Text("只监控（MaaEnd 常驻/自启）").tag("monitor")
+            }
+            .pickerStyle(.menu)
+
+            Text("监控定时").font(.subheadline).fontWeight(.medium)
+            ForEach(Array(model.maaendScheduleTimes.enumerated()), id: \.offset) { index, _ in
+                HStack(spacing: 8) {
+                    TextField("HH:mm", text: Binding(
+                        get: {
+                            model.maaendScheduleTimes.indices.contains(index)
+                                ? model.maaendScheduleTimes[index]
+                                : ""
+                        },
+                        set: { value in
+                            if model.maaendScheduleTimes.indices.contains(index) {
+                                model.maaendScheduleTimes[index] = value
+                            }
+                        }
+                    ))
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 90)
+                    Button {
+                        if model.maaendScheduleTimes.indices.contains(index) {
+                            model.maaendScheduleTimes.remove(at: index)
+                        }
+                    } label: {
+                        Image(systemName: "minus.circle")
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.red)
+                    Spacer()
+                }
+            }
+            HStack {
+                Button("添加时间") {
+                    model.maaendScheduleTimes.append("07:05")
+                }
+                Spacer()
+                Button("同步到 MaaEnd…") { actions.syncMaaEnd() }
+                    .disabled(model.maaendScheduleTimes.isEmpty)
+                Button("测试唤醒屏幕") { actions.testWake() }
+            }
+            Text("“到点前拉起”只负责在定时前打开 MaaEnd，真正开始任务仍由 MaaEnd 的定时策略触发，所以设好时间后必须点一次“同步到 MaaEnd”。提前量沿用全局设置（当前提前 \(model.leadMinutes) 分钟）。MaaEnd 已在运行时不会重复拉起。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .disabled(!model.maaendEnabled)
+        .opacity(model.maaendEnabled ? 1 : 0.55)
     }
 
     private var feishuCard: some View {
@@ -226,7 +333,7 @@ struct SettingsView: View {
     }
 
     private var scheduleCard: some View {
-        card("定时与自动启停") {
+        card("MAA 定时与自动启停") {
             Text("监控定时").font(.subheadline).fontWeight(.medium)
             ForEach(Array(model.scheduleTimes.enumerated()), id: \.offset) { index, _ in
                 HStack(spacing: 8) {
@@ -404,10 +511,10 @@ final class SettingsWindowController: NSWindowController {
             rootView: SettingsView(model: model, actions: actions)
         )
         let window = NSWindow(contentViewController: hosting)
-        window.title = "MAA 状态监控设置"
+        window.title = "MAA / 终末地状态监控设置"
         window.styleMask = [.titled, .closable, .miniaturizable]
-        window.setContentSize(NSSize(width: 600, height: 760))
-        window.minSize = NSSize(width: 560, height: 600)
+        window.setContentSize(NSSize(width: 600, height: 820))
+        window.minSize = NSSize(width: 560, height: 680)
         window.center()
         window.isReleasedWhenClosed = false
         super.init(window: window)

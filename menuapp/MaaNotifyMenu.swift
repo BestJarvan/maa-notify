@@ -6,7 +6,17 @@ import SwiftUI
 // MARK: - Paths
 
 let kHome = FileManager.default.homeDirectoryForCurrentUser
-let kAppSupport = kHome.appendingPathComponent("Library/Application Support/MaaNotify", isDirectory: true)
+// 允许用环境变量把运行数据放到临时目录，便于自动化冒烟测试。
+let kAppSupport: URL = {
+    if let custom = ProcessInfo.processInfo.environment["MAA_NOTIFY_SUPPORT_DIR"],
+       !custom.isEmpty {
+        return URL(fileURLWithPath: custom, isDirectory: true)
+    }
+    return kHome.appendingPathComponent(
+        "Library/Application Support/MaaNotify",
+        isDirectory: true
+    )
+}()
 let kMenuDir = kAppSupport.appendingPathComponent("menuapp", isDirectory: true)
 let kFeedDir = kAppSupport.appendingPathComponent("feed", isDirectory: true)
 let kStateDir = kMenuDir.appendingPathComponent("state", isDirectory: true)
@@ -22,6 +32,10 @@ let kRuntime = kAppSupport.appendingPathComponent("app/maa_notify.py")
 let kBaseConfig = kAppSupport.appendingPathComponent("app/config.json")
 let kPython = "/usr/bin/python3"
 let kMaaAppPath = "/Applications/MAA.app"
+let kMaaEndAppPath = "/Applications/MaaEnd.app"
+let kMxuConfigURL = kHome.appendingPathComponent(
+    "Library/Application Support/MXU/config/mxu-MaaEnd.json"
+)
 let kDefaultMaaDataPath = "~/Library/Containers/com.hguandl.MeoAsstMac/Data"
 let kDefaultMaaDataURL = kHome.appendingPathComponent(
     "Library/Containers/com.hguandl.MeoAsstMac/Data",
@@ -58,6 +72,29 @@ func writeJSON(_ object: [String: Any], to url: URL) {
     ensureDirectory(url.deletingLastPathComponent())
     try? data.write(to: url, options: .atomic)
     try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+}
+
+func baseConfigProjects() -> [String] {
+    let base = loadJSON(kBaseConfig) ?? [:]
+    let raw = base["projects"] as? [String] ?? ["maa"]
+    let known = raw.filter { $0 == "maa" || $0 == "maaend" }
+    return known.isEmpty ? ["maa"] : known
+}
+
+func mxuInstanceInfo() -> (names: [String], defaultName: String) {
+    guard let data = try? Data(contentsOf: kMxuConfigURL),
+          let object = try? JSONSerialization.jsonObject(with: data),
+          let root = object as? [String: Any],
+          let instances = root["instances"] as? [[String: Any]]
+    else { return ([], "") }
+    let names = instances.compactMap { $0["name"] as? String }
+    let lastID = root["lastActiveInstanceId"] as? String
+    let defaultName = instances
+        .first { ($0["id"] as? String) == lastID }
+        .flatMap { $0["name"] as? String }
+        ?? names.first
+        ?? ""
+    return (names, defaultName)
 }
 
 func loadPlist(_ url: URL) -> [String: Any]? {
@@ -384,7 +421,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setupStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
-            button.toolTip = "MAA 状态监控"
+            button.toolTip = "MAA / 终末地状态监控"
             button.target = self
             button.action = #selector(toggleMenuPanel(_:))
             button.sendAction(on: [.leftMouseUp])
@@ -396,6 +433,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: startup / authorization
 
     private func bootstrap() {
+        if !baseConfigProjects().contains("maa") {
+            startMonitoring()
+            maybeShowOnboarding()
+            return
+        }
+
         if let env = ProcessInfo.processInfo.environment["MAA_NOTIFY_SOURCE_DIR"], !env.isEmpty {
             let url = URL(fileURLWithPath: env)
             if validateSource(url) {
@@ -553,10 +596,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: monitoring
 
     private func startMonitoring() {
-        guard let sourceURL else { return }
         stopWatcher()
         mirror?.stop()
+        mirror = nil
         ensureMenuConfig()
+
+        guard let sourceURL, baseConfigProjects().contains("maa") else {
+            startWatcher()
+            return
+        }
 
         let engine = MirrorEngine(
             sourceRoot: sourceURL,
@@ -621,6 +669,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         existing["policy"] = policy
 
+        var projects = base["projects"] as? [String] ?? ["maa"]
+        projects = projects.filter { $0 == "maa" || $0 == "maaend" }
+        if projects.isEmpty { projects = ["maa"] }
+        existing["projects"] = projects
+
+        let instanceInfo = mxuInstanceInfo()
+        var maaend = base["maaend"] as? [String: Any] ?? [:]
+        if maaend["app_path"] == nil { maaend["app_path"] = kMaaEndAppPath }
+        if maaend["mxu_data_dir"] == nil {
+            maaend["mxu_data_dir"] = kHome
+                .appendingPathComponent("Library/Application Support/MXU")
+                .path
+        }
+        if (maaend["instance"] as? String ?? "").isEmpty {
+            maaend["instance"] = instanceInfo.defaultName
+        }
+        if maaend["start_mode"] == nil { maaend["start_mode"] = "launch" }
+        existing["maaend"] = maaend
+
         var runtime = existing["runtime"] as? [String: Any] ?? [:]
         if runtime["dry_run"] == nil {
             runtime["dry_run"] = false
@@ -632,7 +699,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func startWatcher() {
-        guard sourceURL != nil else { return }
+        guard sourceURL != nil || baseConfigProjects().contains("maaend") else { return }
         ensureMenuConfig()
         killStaleWatcher()
 
@@ -831,6 +898,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ?? (feishu["keyword"] as? String)
             ?? "MAA"
 
+        let projects = baseConfigProjects()
+        let maaend = base["maaend"] as? [String: Any] ?? [:]
+        let instanceInfo = mxuInstanceInfo()
+        let maaendInstance = (maaend["instance"] as? String ?? "").isEmpty
+            ? instanceInfo.defaultName
+            : (maaend["instance"] as? String ?? "")
+
         return SettingsModel(
             provider: provider,
             webhook: webhook,
@@ -843,9 +917,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             icon: settings["icon"] as? String ?? iconName,
             launchAtLogin: loginItemEnabled(),
             scheduleTimes: configuredScheduleList(),
+            maaEnabled: projects.contains("maa"),
+            maaendEnabled: projects.contains("maaend"),
+            maaendInstance: maaendInstance,
+            maaendStartMode: maaend["start_mode"] as? String ?? "launch",
+            maaendScheduleTimes: maaend["schedule_times"] as? [String] ?? [],
+            instances: instanceInfo.names,
             maaSchedule: readMaaScheduleText(),
             folderPath: folder,
-            status: sourceURL == nil
+            status: (projects.contains("maa") && sourceURL == nil)
                 ? "还没有选择 MAA 目录。"
                 : (webhookConfigured()
                     ? "配置保存在本机，Webhook 不会上传。"
@@ -867,6 +947,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.icon = fresh.icon
         model.launchAtLogin = fresh.launchAtLogin
         model.scheduleTimes = fresh.scheduleTimes
+        model.maaEnabled = fresh.maaEnabled
+        model.maaendEnabled = fresh.maaendEnabled
+        model.maaendInstance = fresh.maaendInstance
+        model.maaendStartMode = fresh.maaendStartMode
+        model.maaendScheduleTimes = fresh.maaendScheduleTimes
+        model.instances = fresh.instances
         model.maaSchedule = fresh.maaSchedule
         model.folderPath = fresh.folderPath
         model.status = fresh.status
@@ -897,6 +983,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 },
                 applyFolder: { [weak self] in self?.applyFolderFromSettings() },
+                testWake: { [weak self] in self?.testWakeScreen() },
+                syncMaaEnd: { [weak self] in self?.syncMaaEndSchedule() },
                 readMAA: { [weak self] in
                     self?.settingsModel?.scheduleTimes = self?.readMaaScheduleList() ?? []
                     self?.settingsModel?.status = "已从 MAA 读取定时。"
@@ -964,6 +1052,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         policy["auto_start_lead_minutes"] = max(1, model.leadMinutes)
         policy["auto_quit_delay_seconds"] = max(0, model.quitDelay)
         base["policy"] = policy
+
+        var projects: [String] = []
+        if model.maaEnabled { projects.append("maa") }
+        if model.maaendEnabled { projects.append("maaend") }
+        guard !projects.isEmpty else {
+            model.status = "请至少启用一个监控项目（MAA 或终末地）。"
+            return
+        }
+        base["projects"] = projects
+
+        var maaend = base["maaend"] as? [String: Any] ?? [:]
+        if maaend["app_path"] == nil { maaend["app_path"] = kMaaEndAppPath }
+        maaend["instance"] = model.maaendInstance
+        maaend["start_mode"] = model.maaendStartMode
+        let endTimes = model.maaendScheduleTimes
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if endTimes.isEmpty {
+            maaend.removeValue(forKey: "schedule_times")
+        } else {
+            maaend["schedule_times"] = endTimes
+        }
+        base["maaend"] = maaend
         writeJSON(base, to: kBaseConfig)
 
         ensureMenuConfig()
@@ -976,14 +1087,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         applyIcon()
         applyLoginItem(model.launchAtLogin)
 
-        stopWatcher()
-        startWatcher()
+        startMonitoring()
 
         let status = hasWebhook
             ? "已保存并应用。"
             : "已保存；未配置机器人，只监控并记录，不发送通知。"
         refreshSettingsModel()
-        model.status = status
+        if projects.contains("maa") && sourceURL == nil {
+            model.status = "已保存；MAA 目录尚未授权，MAA 项目暂时无法监控。"
+        } else if projects.contains("maaend") && model.maaendScheduleTimes.isEmpty {
+            model.status = status + " 终末地还没有设置监控定时。"
+        } else if projects.contains("maaend") && model.maaendStartMode == "launch" {
+            model.status = status + " 终末地定时需要点“同步到 MaaEnd”才会在应用内触发。"
+        } else {
+            model.status = status
+        }
     }
 
     private func testWebhook() {
@@ -1024,6 +1142,105 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             testProcess = nil
             model.testing = false
             model.status = "测试失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func testWakeScreen() {
+        guard let model = settingsModel else { return }
+        model.status = "正在测试唤醒屏幕…"
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: kPython)
+        process.arguments = [
+            "-B", kRuntime.path, "--config", kBaseConfig.path, "wake", "--test",
+        ]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        process.terminationHandler = { [weak self] proc in
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let output = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            DispatchQueue.main.async {
+                self?.testProcess = nil
+                if proc.terminationStatus == 0 {
+                    self?.settingsModel?.status = output.isEmpty
+                        ? "已请求唤醒屏幕。"
+                        : output.replacingOccurrences(of: "\n", with: "；")
+                } else {
+                    self?.settingsModel?.status = "测试失败：\(String(output.suffix(200)))"
+                }
+            }
+        }
+        testProcess = process
+        do {
+            try process.run()
+        } catch {
+            testProcess = nil
+            model.status = "测试失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func syncMaaEndSchedule() {
+        guard let model = settingsModel else { return }
+        let times = model.maaendScheduleTimes
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !times.isEmpty else {
+            model.status = "请先给终末地添加至少一个定时。"
+            return
+        }
+
+        let alert = NSAlert()
+        alert.messageText = "同步定时到 MaaEnd？"
+        alert.informativeText = """
+        会先退出 MaaEnd，把定时写入实例「\(model.maaendInstance)」的“定时执行”策略，然后重新打开 MaaEnd。
+        写入后，MaaEnd 到点会自己开始任务；MaaNotify 只负责提前拉起。
+        """
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "退出、写入并重新打开")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        saveSettings()
+        model.status = "正在同步 MaaEnd 定时…"
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: kPython)
+        var arguments = [
+            "-B", kRuntime.path,
+            "--config", kBaseConfig.path,
+            "sync-maaend-schedule",
+            "--times", times.joined(separator: ","),
+            "--restart",
+        ]
+        if !model.maaendInstance.isEmpty {
+            arguments.append(contentsOf: ["--instance", model.maaendInstance])
+        }
+        process.arguments = arguments
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        process.terminationHandler = { [weak self] proc in
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            let output = String(data: data, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            DispatchQueue.main.async {
+                self?.syncProcess = nil
+                if proc.terminationStatus == 0 {
+                    self?.settingsModel?.status = output.isEmpty
+                        ? "已同步 MaaEnd 定时。"
+                        : output
+                } else {
+                    self?.settingsModel?.status = "同步失败：\(String(output.suffix(240)))"
+                }
+            }
+        }
+        syncProcess = process
+        do {
+            try process.run()
+        } catch {
+            syncProcess = nil
+            model.status = "同步失败：\(error.localizedDescription)"
         }
     }
 
@@ -1192,14 +1409,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func currentMenuInfo() -> MenuPanelInfo {
         let status = loadJSON(kStatus) ?? [:]
-        let state = loadJSON(kStateDir.appendingPathComponent("state.json")) ?? [:]
-        let error = (status["error"] as? String) ?? ""
-        let source = sourceURL?.path ?? ""
+        let projects = baseConfigProjects()
+        let error = projects.contains("maa") ? (status["error"] as? String ?? "") : ""
         let watcherRunning = watcher?.isRunning ?? false
+        let authorized = sourceURL != nil || projects.contains("maaend")
 
         let headline: String
         let panelStatus: MenuPanelStatus
-        if source.isEmpty {
+        if !authorized {
             headline = "未授权"
             panelStatus = .unauthorized
         } else if !error.isEmpty {
@@ -1213,26 +1430,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             panelStatus = .running
         }
 
-        let last: String
-        if let lastRun = state["last_run"] as? [String: Any] {
-            let slot = lastRun["slot"] as? String ?? ""
-            let st = lastRun["status"] as? String ?? ""
-            let counts = lastRun["counts"] as? [String: Any] ?? [:]
-            let completed = (counts["completed"] as? NSNumber)?.intValue ?? 0
-            let total = (counts["total"] as? NSNumber)?.intValue ?? 0
-            last = "\(slot) \(statusLabel(st))（\(completed)/\(total)）"
-        } else {
-            last = "暂无"
+        var rows: [MenuPanelProject] = []
+        if projects.contains("maa") {
+            let state = loadJSON(kStateDir.appendingPathComponent("state.json")) ?? [:]
+            rows.append(
+                MenuPanelProject(
+                    name: "MAA",
+                    last: lastRunText(state),
+                    schedule: scheduleText(configuredScheduleList())
+                )
+            )
+        }
+        if projects.contains("maaend") {
+            let state = loadJSON(kStateDir.appendingPathComponent("state-maaend.json")) ?? [:]
+            let base = loadJSON(kBaseConfig) ?? [:]
+            let maaend = base["maaend"] as? [String: Any] ?? [:]
+            rows.append(
+                MenuPanelProject(
+                    name: "终末地",
+                    last: lastRunText(state),
+                    schedule: scheduleText(maaend["schedule_times"] as? [String] ?? [])
+                )
+            )
         }
 
-        let schedule = configuredScheduleList().joined(separator: " / ")
+        let scope: String
+        if projects.contains("maa") && projects.contains("maaend") {
+            scope = "MAA / 终末地 监控"
+        } else if projects.contains("maaend") {
+            scope = "终末地 监控"
+        } else {
+            scope = "MAA 监控"
+        }
+
         return MenuPanelInfo(
             headline: headline,
             status: panelStatus,
-            last: last,
-            schedule: schedule.isEmpty ? nil : schedule,
+            scope: scope,
+            projects: rows,
             error: error.isEmpty ? nil : String(error.prefix(100))
         )
+    }
+
+    private func lastRunText(_ state: [String: Any]) -> String? {
+        guard let lastRun = state["last_run"] as? [String: Any] else { return "暂无" }
+        let slot = lastRun["slot"] as? String ?? ""
+        let st = lastRun["status"] as? String ?? ""
+        let counts = lastRun["counts"] as? [String: Any] ?? [:]
+        let completed = (counts["completed"] as? NSNumber)?.intValue ?? 0
+        let total = (counts["total"] as? NSNumber)?.intValue ?? 0
+        let instance = lastRun["instance"] as? String ?? ""
+        var text = ""
+        if !instance.isEmpty { text += "\(instance) " }
+        text += "\(slot) \(statusLabel(st))（\(completed)/\(total)）"
+        return text
+    }
+
+    private func scheduleText(_ items: [String]) -> String? {
+        let cleaned = items
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        return cleaned.isEmpty ? nil : cleaned.joined(separator: " / ")
     }
 
     @objc private func toggleMenuPanel(_ sender: Any?) {
@@ -1340,8 +1598,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshStatusIcon() {
         let status = loadJSON(kStatus) ?? [:]
-        let error = (status["error"] as? String) ?? ""
-        updateIcon(error: error, authorized: sourceURL != nil)
+        let projects = baseConfigProjects()
+        let error = projects.contains("maa") ? (status["error"] as? String ?? "") : ""
+        updateIcon(
+            error: error,
+            authorized: sourceURL != nil || projects.contains("maaend")
+        )
     }
 
     private func updateIcon(error: String, authorized: Bool) {

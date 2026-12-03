@@ -13,6 +13,8 @@ from __future__ import annotations
 import argparse
 import base64
 import copy
+import ctypes
+import ctypes.util
 import hashlib
 import hmac
 import json
@@ -38,6 +40,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 APP_NAME = "MaaNotify"
+PROJECT_NAMES = {"maa": "MAA", "maaend": "终末地"}
 APP_SUPPORT = Path.home() / "Library" / "Application Support" / APP_NAME
 LOG_DIR = Path.home() / "Library" / "Logs" / APP_NAME
 STATE_PATH = APP_SUPPORT / "state.json"
@@ -56,6 +59,28 @@ MAA_DAILY_PLIST = (
     MAA_CONTAINER / "Library" / "Application Support" / "DailyTasks" / "Default.plist"
 )
 MAA_APP_PATH = Path("/Applications/MAA.app")
+MAAEND_APP_PATH = Path("/Applications/MaaEnd.app")
+MXU_DATA_DIR = Path.home() / "Library" / "Application Support" / "MXU"
+MAAEND_PLAYCOVER_GAME = (
+    Path.home()
+    / "Library/Containers/io.playcover.PlayCover/Applications/com.hypergryph.endfield.app"
+)
+
+# ---------------------------------------------------------------------------
+# FIXME(maaend-upstream): 临时兜底，上游修复后整段删除
+#
+# 实测 MaaEnd 的 CloseGamePlayCover 任务只做界面操作，不会真正结束 PlayCover
+# 里的游戏进程；日志显示“关闭游戏”完成时游戏仍在运行。
+# 这里在上游任务“成功”后二次确认进程，如果还活着就强制结束。
+#
+# 删除步骤（上游 PR 合并后）：
+#   1. 把 MAAEND_UPSTREAM_CLOSE_GAME_BROKEN 改为 False；
+#   2. 删除 MaaEndWatcher._maybe_close_game / _game_pids / _terminate_game
+#      以及 _finalize 中的调用；
+#   3. 删除 config 的 maaend.close_game_fallback / game_process_pattern；
+#   4. 删除 docs/maaend-upstream-workarounds.md 与 README 里的临时说明。
+# ---------------------------------------------------------------------------
+MAAEND_UPSTREAM_CLOSE_GAME_BROKEN = True
 
 TASK_LABEL_BY_KEY: Dict[str, str] = {
     "startup": "开始唤醒",
@@ -124,6 +149,7 @@ REASON_PATTERNS: List[Tuple[str, str]] = [
 ]
 
 DEFAULT_CONFIG: Dict[str, Any] = {
+    "projects": ["maa"],
     "feishu": {
         # 兼容旧配置；新配置请使用 notify。
         "webhook": "",
@@ -159,6 +185,21 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "schedule_times": [],
         "fallback_times": ["07:02", "19:01"],
     },
+    "maaend": {
+        "app_path": str(MAAEND_APP_PATH),
+        "mxu_data_dir": str(MXU_DATA_DIR),
+        "config_file": "",
+        "interface_file": "",
+        "locale": "zh_cn",
+        "instance": "",
+        "log_dir": "",
+        "start_mode": "launch",
+        "close_game_fallback": True,
+        "game_process_pattern": str(MAAEND_PLAYCOVER_GAME),
+        "schedule_times": [],
+        "fallback_times": [],
+        "include_closedown": True,
+    },
     "policy": {
         "grace_minutes": 30,
         "idle_timeout_minutes": 15,
@@ -171,6 +212,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "auto_quit_maa": False,
         "auto_start_lead_minutes": 5,
         "auto_quit_delay_seconds": 60,
+        "wake_screen": True,
+        "wake_lead_seconds": 60,
+        "keep_awake": True,
+        "keep_awake_max_minutes": 240,
     },
     "runtime": {"dry_run": False},
 }
@@ -320,6 +365,220 @@ def setup_logging(verbose: bool = False) -> None:
     root = logging.getLogger()
     root.handlers[:] = handlers
     root.setLevel(level)
+
+
+# ---------------------------------------------------------------------------
+# 屏幕唤醒 / 防睡眠
+# ---------------------------------------------------------------------------
+
+CAFFEINATE_BIN = "/usr/bin/caffeinate"
+CF_STRING_ENCODING_UTF8 = 0x08000100
+
+_CG_LIB: Any = None
+_CF_LIB: Any = None
+
+
+def _load_framework(name: str) -> Any:
+    path = ctypes.util.find_library(name)
+    if not path:
+        path = "/System/Library/Frameworks/%s.framework/%s" % (name, name)
+    return ctypes.CDLL(path)
+
+
+def _coregraphics() -> Any:
+    global _CG_LIB
+    if _CG_LIB is None:
+        try:
+            _CG_LIB = _load_framework("CoreGraphics")
+        except Exception as exc:  # noqa: BLE001
+            log.debug("加载 CoreGraphics 失败：%s", exc)
+            _CG_LIB = False
+    return _CG_LIB or None
+
+
+def _corefoundation() -> Any:
+    global _CF_LIB
+    if _CF_LIB is None:
+        try:
+            _CF_LIB = _load_framework("CoreFoundation")
+        except Exception as exc:  # noqa: BLE001
+            log.debug("加载 CoreFoundation 失败：%s", exc)
+            _CF_LIB = False
+    return _CF_LIB or None
+
+
+def display_asleep() -> Optional[bool]:
+    """显示器是否处于睡眠。返回 None 表示当前环境无法判断。"""
+    cg = _coregraphics()
+    if cg is None:
+        return None
+    try:
+        cg.CGMainDisplayID.restype = ctypes.c_uint32
+        cg.CGDisplayIsAsleep.argtypes = [ctypes.c_uint32]
+        cg.CGDisplayIsAsleep.restype = ctypes.c_bool
+        return bool(cg.CGDisplayIsAsleep(cg.CGMainDisplayID()))
+    except Exception as exc:  # noqa: BLE001
+        log.debug("读取显示器状态失败：%s", exc)
+        return None
+
+
+def screen_locked() -> Optional[bool]:
+    """当前会话是否锁屏。返回 None 表示无法判断（例如非图形会话）。"""
+    cg = _coregraphics()
+    cf = _corefoundation()
+    if cg is None or cf is None:
+        return None
+    try:
+        cg.CGSessionCopyCurrentDictionary.restype = ctypes.c_void_p
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFStringCreateWithCString.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_char_p,
+            ctypes.c_uint32,
+        ]
+        cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+        cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        cf.CFBooleanGetValue.restype = ctypes.c_bool
+        cf.CFBooleanGetValue.argtypes = [ctypes.c_void_p]
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+
+        session = cg.CGSessionCopyCurrentDictionary()
+        if not session:
+            return None
+        key = cf.CFStringCreateWithCString(
+            None, b"CGSSessionScreenIsLocked", CF_STRING_ENCODING_UTF8
+        )
+        if not key:
+            cf.CFRelease(session)
+            return None
+        value = cf.CFDictionaryGetValue(session, key)
+        locked = bool(cf.CFBooleanGetValue(value)) if value else False
+        cf.CFRelease(key)
+        cf.CFRelease(session)
+        return locked
+    except Exception as exc:  # noqa: BLE001
+        log.debug("读取锁屏状态失败：%s", exc)
+        return None
+
+
+def screen_state() -> Dict[str, Any]:
+    asleep = display_asleep()
+    locked = screen_locked()
+    return {
+        "display_asleep": asleep,
+        "locked": locked,
+        "awake": (asleep is False) if asleep is not None else None,
+    }
+
+
+def screen_state_text(state: Dict[str, Any]) -> str:
+    if state.get("locked"):
+        return "已锁定"
+    if state.get("display_asleep") is True:
+        return "显示器睡眠"
+    if state.get("display_asleep") is False:
+        return "已唤醒"
+    return "未知"
+
+
+def wake_display(timeout: int = 3) -> bool:
+    """通过 caffeinate 声明用户活动，把显示器从睡眠中唤醒。
+
+    注意：锁屏时只能唤醒到锁屏界面，程序无法输入密码解锁。
+    """
+    if not Path(CAFFEINATE_BIN).exists():
+        log.warning("找不到 %s，无法唤醒显示器", CAFFEINATE_BIN)
+        return False
+    try:
+        subprocess.run(
+            [CAFFEINATE_BIN, "-u", "-t", str(max(1, int(timeout)))],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=max(5, int(timeout) + 5),
+            check=False,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("唤醒显示器失败：%s", exc)
+        return False
+    time.sleep(0.5)
+    asleep = display_asleep()
+    if asleep is None:
+        return True
+    return not asleep
+
+
+def wake_window_for(
+    schedule: List[Tuple[int, int]],
+    now: datetime,
+    lead_seconds: int = 60,
+    grace_minutes: int = 30,
+) -> Optional[Tuple[datetime, str]]:
+    """返回当前应保持唤醒的时间窗（结束时间, slot key）。"""
+    best: Optional[Tuple[datetime, str]] = None
+    for day_offset in (-1, 0, 1):
+        base = now + timedelta(days=day_offset)
+        for hour, minute in schedule:
+            slot = base.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            start = slot - timedelta(seconds=max(0, int(lead_seconds)))
+            end = slot + timedelta(minutes=max(0, int(grace_minutes)))
+            if start <= now <= end:
+                item = (end, slot.strftime("%Y-%m-%dT%H:%M"))
+                if best is None or item[0] > best[0]:
+                    best = item
+    return best
+
+
+class KeepAwake:
+    """常驻 caffeinate，防止显示器与系统空闲睡眠。
+
+    用 ``-w <pid>`` 绑定当前进程：watcher 异常退出时 assertion 也会自动释放。
+    """
+
+    def __init__(self) -> None:
+        self.proc: Optional[subprocess.Popen] = None
+        self.started_at: Optional[datetime] = None
+
+    @property
+    def active(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def start(self) -> bool:
+        if self.active:
+            return True
+        if not Path(CAFFEINATE_BIN).exists():
+            log.warning("找不到 %s，无法保持唤醒", CAFFEINATE_BIN)
+            return False
+        try:
+            self.proc = subprocess.Popen(
+                [CAFFEINATE_BIN, "-dims", "-w", str(os.getpid())],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            log.warning("启动 caffeinate 失败：%s", exc)
+            self.proc = None
+            return False
+        self.started_at = datetime.now()
+        log.info("已开启防睡眠（caffeinate pid=%s）", self.proc.pid)
+        return True
+
+    def stop(self) -> None:
+        proc, self.proc = self.proc, None
+        self.started_at = None
+        if proc is None:
+            return
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            except Exception:  # noqa: BLE001
+                pass
+        log.info("已释放防睡眠")
 
 
 # ---------------------------------------------------------------------------
@@ -856,6 +1115,648 @@ def write_maa_schedule(
 
 
 # ---------------------------------------------------------------------------
+# 终末地（MaaEnd / MXU）
+# ---------------------------------------------------------------------------
+
+
+def maaend_paths(cfg: Dict[str, Any]) -> Dict[str, Path]:
+    section = cfg.get("maaend") or {}
+    app = expand_path(section.get("app_path") or MAAEND_APP_PATH)
+    macos = app / "Contents" / "MacOS"
+    data = expand_path(section.get("mxu_data_dir") or MXU_DATA_DIR)
+    log_dir = expand_path(section["log_dir"]) if section.get("log_dir") else data / "debug"
+    interface = (
+        expand_path(section["interface_file"])
+        if section.get("interface_file")
+        else macos / "interface.json"
+    )
+    config_file = Path(section["config_file"]) if section.get("config_file") else Path()
+    return {
+        "app": app,
+        "log_dir": log_dir,
+        "interface": interface,
+        "config_file": config_file,
+        "mxu_config_dir": data / "config",
+        "locale": macos / "locales" / "interface" / ("%s.json" % (section.get("locale") or "zh_cn")),
+    }
+
+
+def _strip_jsonc(text: str) -> str:
+    """去掉 // 与 /* */ 注释，忽略字符串内部的斜杠（例如 URL）。"""
+    out: List[str] = []
+    index = 0
+    length = len(text)
+    in_string = False
+    escaped = False
+    while index < length:
+        char = text[index]
+        if in_string:
+            out.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            out.append(char)
+            index += 1
+            continue
+        if char == "/" and index + 1 < length and text[index + 1] == "/":
+            while index < length and text[index] not in "\r\n":
+                index += 1
+            continue
+        if char == "/" and index + 1 < length and text[index + 1] == "*":
+            index += 2
+            while index + 1 < length and not (text[index] == "*" and text[index + 1] == "/"):
+                index += 1
+            index += 2
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def read_jsonc(path: Path) -> Any:
+    """读取 MaaEnd 的 JSONC（允许注释和尾逗号）。"""
+    raw = path.read_text(encoding="utf-8")
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        pass
+    text = re.sub(r",(\s*[}\]])", r"\1", _strip_jsonc(raw))
+    return json.loads(text)
+
+
+def discover_mxu_config(paths: Dict[str, Path], project_name: str = "") -> Optional[Path]:
+    directory = paths["mxu_config_dir"]
+    if not directory.exists():
+        return None
+    if project_name:
+        exact = directory / ("mxu-%s.json" % project_name)
+        if exact.exists():
+            return exact
+    candidates = sorted(directory.glob("mxu-*.json"))
+    for path in candidates:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        if isinstance(data, dict) and data.get("instances"):
+            return path
+    return candidates[0] if candidates else None
+
+
+def clean_task_label(text: str) -> str:
+    """去掉标签开头的 emoji/符号，保留中文名。"""
+    value = (text or "").strip()
+    cleaned = re.sub(r"^[^\w\u4e00-\u9fff]+", "", value).strip()
+    return cleaned or value
+
+
+@dataclass
+class MaaEndTask:
+    name: str
+    entry: str
+    label: str
+    group: str = ""
+
+
+@dataclass
+class MaaEndInstance:
+    id: str
+    name: str
+    controller: str
+    tasks: List[Dict[str, Any]] = field(default_factory=list)
+    policies: List[Dict[str, Any]] = field(default_factory=list)
+
+
+class MaaEndProject:
+    """只读解析 MaaEnd 的 interface.json 与 MXU 实例配置。"""
+
+    def __init__(self, cfg: Dict[str, Any]):
+        self.cfg = cfg
+        self.paths = maaend_paths(cfg)
+        self.interface: Dict[str, Any] = {}
+        self.locale: Dict[str, Any] = {}
+        self.config: Dict[str, Any] = {}
+        self.config_path: Optional[Path] = None
+        self.tasks: List[MaaEndTask] = []
+        self.by_name: Dict[str, MaaEndTask] = {}
+        self.by_entry: Dict[str, MaaEndTask] = {}
+        self.instances: List[MaaEndInstance] = []
+        self._load_interface()
+        self._load_config()
+
+    def _load_interface(self) -> None:
+        path = self.paths["interface"]
+        if not path.exists():
+            log.warning("找不到 MaaEnd interface.json：%s", path)
+            return
+        try:
+            data = read_jsonc(path)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("解析 interface.json 失败：%s", exc)
+            return
+        if not isinstance(data, dict):
+            return
+        self.interface = data
+        locale_path = self.paths["locale"]
+        if locale_path.exists():
+            try:
+                self.locale = json.loads(locale_path.read_text(encoding="utf-8"))
+            except Exception as exc:  # noqa: BLE001
+                log.debug("读取 locale 失败：%s", exc)
+
+        tasks: List[Dict[str, Any]] = []
+        raw_tasks = data.get("task")
+        if isinstance(raw_tasks, list):
+            tasks.extend(item for item in raw_tasks if isinstance(item, dict))
+        for rel in data.get("import") or []:
+            if not isinstance(rel, str):
+                continue
+            imported = path.parent / rel
+            if not imported.exists():
+                continue
+            try:
+                extra = read_jsonc(imported)
+            except Exception as exc:  # noqa: BLE001
+                log.debug("解析导入文件失败 %s：%s", imported, exc)
+                continue
+            if isinstance(extra, dict) and isinstance(extra.get("task"), list):
+                tasks.extend(item for item in extra["task"] if isinstance(item, dict))
+
+        for item in tasks:
+            name = str(item.get("name") or "")
+            if not name:
+                continue
+            entry = str(item.get("entry") or name)
+            label = self._resolve_label(item.get("label"), name)
+            self.tasks.append(
+                MaaEndTask(
+                    name=name,
+                    entry=entry,
+                    label=clean_task_label(label),
+                    group=str(item.get("group") or ""),
+                )
+            )
+        self.by_name = {item.name: item for item in self.tasks}
+        for item in self.tasks:
+            self.by_entry.setdefault(item.entry, item)
+
+    def _resolve_label(self, raw: Any, name: str) -> str:
+        text = str(raw or "")
+        if text.startswith("$"):
+            key = text[1:]
+            value = self.locale.get(key)
+            if isinstance(value, str) and value:
+                return value
+        if self.locale:
+            value = self.locale.get("task.%s.label" % name)
+            if isinstance(value, str) and value:
+                return value
+        return text or name
+
+    def _load_config(self) -> None:
+        path = self.paths["config_file"]
+        if str(path) in ("", ".") or not path.exists():
+            name = str(self.interface.get("name") or "")
+            path = discover_mxu_config(self.paths, name) or Path("")
+        if not path or not str(path):
+            log.warning("找不到 MXU 配置（%s）", self.paths["mxu_config_dir"])
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("解析 MXU 配置失败 %s：%s", path, exc)
+            return
+        if not isinstance(data, dict):
+            return
+        self.config_path = path
+        self.config = data
+        for item in data.get("instances") or []:
+            if not isinstance(item, dict):
+                continue
+            self.instances.append(
+                MaaEndInstance(
+                    id=str(item.get("id") or ""),
+                    name=str(item.get("name") or ""),
+                    controller=str(item.get("controllerName") or ""),
+                    tasks=[t for t in item.get("tasks") or [] if isinstance(t, dict)],
+                    policies=[
+                        x
+                        for x in item.get("schedulePolicies") or []
+                        if isinstance(x, dict)
+                    ],
+                )
+            )
+
+    def instance(self, wanted: str = "") -> Optional[MaaEndInstance]:
+        wanted = (wanted or "").strip()
+        if wanted:
+            for item in self.instances:
+                if item.name == wanted or item.id == wanted:
+                    return item
+            return None
+        last = str(self.config.get("lastActiveInstanceId") or "")
+        for item in self.instances:
+            if item.id == last:
+                return item
+        return self.instances[0] if self.instances else None
+
+    def effective_task_names(self, instance: MaaEndInstance) -> List[str]:
+        names: List[str] = []
+        for item in instance.tasks:
+            name = str(item.get("taskName") or "")
+            if not name or name.startswith("__MXU"):
+                continue
+            enabled = bool(item.get("enabled", True))
+            by_controller = item.get("enabledByController") or {}
+            if instance.controller and instance.controller in by_controller:
+                enabled = bool(by_controller[instance.controller])
+            if enabled:
+                names.append(name)
+        return names
+
+    def task_for_name(self, name: str) -> Optional[MaaEndTask]:
+        return self.by_name.get(name)
+
+    def task_for_entry(self, entry: str) -> Optional[MaaEndTask]:
+        return self.by_entry.get(entry)
+
+    def label_for_entry(self, entry: str) -> str:
+        task = self.by_entry.get(entry)
+        return task.label if task else entry
+
+    def expected_tasks(
+        self, instance: MaaEndInstance, include_closedown: bool = True
+    ) -> List[ExpectedTask]:
+        out: List[ExpectedTask] = []
+        for name in self.effective_task_names(instance):
+            task = self.by_name.get(name)
+            if task is None:
+                # 配置里是旧名字/已删除任务：保留原名，避免直接丢掉。
+                task = MaaEndTask(name=name, entry=name, label=name)
+            if not include_closedown and task.entry.lower().startswith("closegame"):
+                continue
+            out.append(
+                ExpectedTask(
+                    key=task.entry,
+                    base_label=task.label,
+                    display=task.label,
+                )
+            )
+        return out
+
+
+@dataclass
+class MaaEndEvent:
+    ts: datetime
+    kind: str
+    data: Dict[str, Any] = field(default_factory=dict)
+
+
+APP_LOG_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s+([A-Z]+)\s+\[([A-Za-z_]+)\]\s?(.*)$"
+)
+CORE_LOG_RE = re.compile(
+    r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\.(\d{3})\]\[([A-Z]+)\]"
+)
+ON_EVENT_RE = re.compile(r"\[msg=([A-Za-z.]+)\]\s*\[details=(\{.*\})\]\s*$")
+
+
+def _parse_log_ts(text: str, millis: str = "0") -> Optional[datetime]:
+    try:
+        return datetime.strptime(text, "%Y-%m-%d %H:%M:%S") + timedelta(
+            milliseconds=int(millis)
+        )
+    except ValueError:
+        return None
+
+
+def parse_maaend_app_line(line: str) -> Optional[MaaEndEvent]:
+    """解析 MXU 应用日志（YYYY-MM-DD-N.log）。"""
+    match = APP_LOG_RE.match(line)
+    if not match:
+        return None
+    ts = _parse_log_ts(match.group(1))
+    if ts is None:
+        return None
+    tag = match.group(3)
+    message = match.group(4).strip()
+
+    found = re.search(r"实例:\s*([^,]+?)\s*,\s*任务数:\s*(\d+)", message)
+    if found:
+        return MaaEndEvent(
+            ts=ts,
+            kind="run_start",
+            data={"instance_id": found.group(1).strip(), "count": int(found.group(2))},
+        )
+
+    found = re.match(r"任务\[(\d+)\]:\s*entry=([A-Za-z0-9_]+)", message)
+    if found:
+        return MaaEndEvent(
+            ts=ts,
+            kind="task_spec",
+            data={"index": int(found.group(1)), "entry": found.group(2)},
+        )
+
+    found = re.search(r"实例\s+(.+?):\s*开始执行任务,\s*数量:\s*(\d+)", message)
+    if found:
+        return MaaEndEvent(
+            ts=ts,
+            kind="run_started",
+            data={"instance": found.group(1).strip(), "count": int(found.group(2))},
+        )
+
+    found = re.search(r"实例\s+(.+?):\s*任务启动失败:\s*(.*)", message)
+    if found:
+        return MaaEndEvent(
+            ts=ts,
+            kind="start_failed",
+            data={"instance": found.group(1).strip(), "reason": found.group(2).strip()},
+        )
+
+    found = re.search(r"收到 state-changed.*kind:\s*([A-Za-z-]+)", message)
+    if found:
+        kind = found.group(1)
+        if kind == "tasks-completed":
+            return MaaEndEvent(ts=ts, kind="run_done", data={"source": "state-changed"})
+        if kind in ("task-stopped", "task-error"):
+            return MaaEndEvent(ts=ts, kind="run_stopped", data={"source": kind})
+
+    found = re.search(r"停止任务,\s*实例:\s*(\S+)", message)
+    if found:
+        return MaaEndEvent(
+            ts=ts, kind="run_stopped", data={"instance_id": found.group(1)}
+        )
+    found = re.search(r"\[task-stop#([^\]]+)\]\s*停止任务", message)
+    if found:
+        return MaaEndEvent(
+            ts=ts, kind="run_stopped", data={"instance_id": found.group(1)}
+        )
+
+    found = re.search(r"更新检查完成:\s*最新版本=([^,]+?),\s*有更新=(true|false)", message)
+    if found:
+        return MaaEndEvent(
+            ts=ts,
+            kind="update",
+            data={"version": found.group(1).strip(), "has_update": found.group(2) == "true"},
+        )
+
+    if "[调度器]" in message and "准时触发" in message:
+        return MaaEndEvent(ts=ts, kind="schedule_trigger", data={"source": message})
+
+    if tag == "App" and "任务启动异常" in message:
+        return MaaEndEvent(ts=ts, kind="start_failed", data={"reason": "任务启动异常"})
+
+    return None
+
+
+def parse_maaend_core_line(line: str) -> Optional[MaaEndEvent]:
+    """解析 MaaFramework 核心日志（maafw.log）里的任务事件。"""
+    match = CORE_LOG_RE.match(line)
+    if not match:
+        return None
+    ts = _parse_log_ts(match.group(1), match.group(2))
+    if ts is None:
+        return None
+    level = match.group(3)
+
+    if "!!!OnEventNotify!!!" in line:
+        event = ON_EVENT_RE.search(line)
+        if not event:
+            return None
+        message, raw_details = event.group(1), event.group(2)
+        if not message.startswith("Tasker.Task."):
+            return None
+        try:
+            details = json.loads(raw_details)
+        except json.JSONDecodeError:
+            details = {}
+        if not isinstance(details, dict):
+            details = {}
+        details.setdefault("task_id", 0)
+        details.setdefault("entry", "")
+        details.setdefault("reason", "")
+        if message == "Tasker.Task.Starting":
+            kind = "task_started"
+        elif message == "Tasker.Task.Succeeded":
+            kind = "task_completed"
+        elif message == "Tasker.Task.Failed":
+            kind = "task_failed"
+        else:
+            return None
+        return MaaEndEvent(ts=ts, kind=kind, data=details)
+
+    if level == "ERR":
+        head, _, tail = line.partition("] ")
+        text = line[len(head) + 2 :] if head else line
+        text = re.sub(r"^\|\s*", "", text).strip()
+        if text:
+            return MaaEndEvent(ts=ts, kind="core_error", data={"message": text[:300]})
+    return None
+
+
+def read_maaend_schedule(cfg: Dict[str, Any]) -> List[Tuple[int, int]]:
+    section = cfg.get("maaend") or {}
+    slots = parse_schedule_times(section.get("schedule_times") or [])
+    if slots:
+        return slots
+    return parse_schedule_times(section.get("fallback_times") or [])
+
+
+def latest_maaend_log(directory: Path) -> Optional[Path]:
+    if not directory.exists():
+        return None
+    best: Optional[Path] = None
+    best_mtime = -1.0
+    for path in directory.glob("*.log"):
+        if not re.match(r"^\d{4}-\d{2}-\d{2}-\d+\.log$", path.name):
+            continue
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        if mtime > best_mtime:
+            best, best_mtime = path, mtime
+    return best
+
+
+def maaend_process_running(cfg: Dict[str, Any]) -> Optional[bool]:
+    app_path = str((cfg.get("maaend") or {}).get("app_path") or MAAEND_APP_PATH)
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/pgrep", "-f", app_path],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        return proc.returncode == 0
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _quit_maaend_app(cfg: Dict[str, Any]) -> bool:
+    app_path = str((cfg.get("maaend") or {}).get("app_path") or MAAEND_APP_PATH)
+    try:
+        subprocess.run(
+            [
+                "/usr/bin/osascript",
+                "-e",
+                'tell application id "com.maaend.app" to quit',
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+    except Exception:  # noqa: BLE001
+        return False
+    deadline = time.time() + 12
+    while time.time() < deadline:
+        if maaend_process_running(cfg) is False:
+            return True
+        time.sleep(0.5)
+    return maaend_process_running(cfg) is False
+
+
+def _open_maaend_app(cfg: Dict[str, Any]) -> bool:
+    app_path = str((cfg.get("maaend") or {}).get("app_path") or MAAEND_APP_PATH)
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/open", "-a", app_path],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+            check=False,
+        )
+        return proc.returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def sync_maaend_schedule(
+    cfg: Dict[str, Any],
+    slots: List[Tuple[int, int]],
+    instance_name: str = "",
+    policy_name: str = "MaaNotify",
+    restart: bool = False,
+) -> Tuple[bool, str]:
+    """把定时写入 MaaEnd 实例的 schedulePolicies（MXU 的应用内定时）。
+
+    MaaEnd 正在运行时 MXU 会在退出/保存时覆盖配置文件，所以要求先退出。
+    """
+    if not slots:
+        return False, "定时为空，无法同步。"
+    project = MaaEndProject(cfg)
+    config_path = project.config_path
+    if config_path is None:
+        return False, "找不到 MXU 配置（mxu-MaaEnd.json），请先运行一次 MaaEnd。"
+    instance = project.instance(instance_name)
+    if instance is None:
+        names = "、".join(item.name for item in project.instances) or "（无）"
+        return False, "找不到实例 %s；可用实例：%s" % (instance_name or "（默认）", names)
+    relaunch = False
+    running = maaend_process_running(cfg)
+    if running:
+        if not restart:
+            return False, "MaaEnd 正在运行，请先退出 MaaEnd 再同步定时（否则会被覆盖）。"
+        if not _quit_maaend_app(cfg):
+            return False, "无法自动退出 MaaEnd，请手动退出后再同步。"
+        relaunch = True
+
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        return False, "读取 MXU 配置失败：%s" % exc
+    if not isinstance(data, dict):
+        return False, "MXU 配置格式不正确。"
+
+    target = None
+    for item in data.get("instances") or []:
+        if isinstance(item, dict) and str(item.get("id") or "") == instance.id:
+            target = item
+            break
+    if target is None:
+        return False, "MXU 配置里找不到实例 %s。" % instance.name
+
+    times = ["%02d:%02d" % slot for slot in slots]
+    policies = [
+        item for item in target.get("schedulePolicies") or [] if isinstance(item, dict)
+    ]
+    policy = None
+    for item in policies:
+        if item.get("name") == policy_name or item.get("id") == "manotify":
+            policy = item
+            break
+    if policy is None:
+        policy = {"id": "manotify", "name": policy_name}
+        policies.append(policy)
+    policy.update(
+        {
+            "id": policy.get("id") or "manotify",
+            "name": policy_name,
+            "enabled": True,
+            "weekdays": [0, 1, 2, 3, 4, 5, 6],
+            "times": times,
+        }
+    )
+    target["schedulePolicies"] = policies
+
+    try:
+        backup = config_path.with_name(
+            config_path.name + ".bak-" + datetime.now().strftime("%Y%m%d-%H%M%S")
+        )
+        backup.write_bytes(config_path.read_bytes())
+        mode = config_path.stat().st_mode
+        write_json_atomic(config_path, data)
+        os.chmod(config_path, mode)
+    except OSError as exc:
+        return False, "写入 MXU 配置失败：%s" % exc
+
+    if relaunch:
+        _open_maaend_app(cfg)
+    message = "已写入实例「%s」的定时策略「%s」：%s（每天）。" % (
+        instance.name,
+        policy_name,
+        ", ".join(times),
+    )
+    if relaunch:
+        message += " 已重新打开 MaaEnd。"
+    return True, message
+
+
+def check_maaend_access(cfg: Dict[str, Any]) -> Tuple[bool, str, str]:
+    paths = maaend_paths(cfg)
+    log_dir = paths["log_dir"]
+    if not log_dir.exists():
+        return False, str(log_dir), "日志目录不存在（MaaEnd 可能还没有运行过）"
+    try:
+        next(log_dir.iterdir(), None)
+    except PermissionError as exc:
+        return False, str(log_dir), str(exc)
+    except OSError as exc:
+        return False, str(log_dir), str(exc)
+    candidates = [paths["interface"]]
+    config = paths["config_file"]
+    if str(config) not in ("", ".") and config.exists():
+        candidates.append(config)
+    for path in candidates:
+        if not path.exists():
+            return False, str(path), "文件不存在"
+        try:
+            with path.open("rb") as fh:
+                fh.read(1)
+        except OSError as exc:
+            return False, str(path), str(exc)
+    return True, "", ""
+
+
+# ---------------------------------------------------------------------------
 # 日志解析
 # ---------------------------------------------------------------------------
 
@@ -903,10 +1804,12 @@ class UpdateEvent:
     detail: str
     ts: datetime
     source: str
+    project: str = "maa"
 
     @property
     def title(self) -> str:
-        return "MAA 资源更新" if self.kind == "resource" else "MAA 版本更新"
+        name = PROJECT_NAMES.get(self.project, "MAA")
+        return "%s 资源更新" % name if self.kind == "resource" else "%s 版本更新" % name
 
     @property
     def key(self) -> str:
@@ -924,6 +1827,7 @@ class UpdateEvent:
             "detail": self.detail,
             "time": self.ts.strftime("%Y-%m-%d %H:%M:%S"),
             "source": self.source,
+            "project": self.project,
         }
 
 
@@ -1246,6 +2150,7 @@ class Run:
     sanity_start: str = ""
     sanity_end: str = ""
     last_event_ts: Optional[datetime] = None
+    screen_locked: bool = False
 
     @classmethod
     def create(
@@ -1338,6 +2243,59 @@ class Run:
         running.sort(key=lambda item: item.start or ts)
         running[0].fail(ts, reason or "任务出错")
         self.failure_times.append(ts)
+
+    def _tasks_for_entry(self, entry: str) -> List["TaskState"]:
+        return [item for item in self.tasks if item.key == entry]
+
+    def begin_entry(self, entry: str, ts: datetime) -> None:
+        """按 entry 开始任务（MaaFramework 事件用，不依赖中文标签）。"""
+        pending = [
+            item for item in self._tasks_for_entry(entry) if item.state == "pending"
+        ]
+        if pending:
+            task = pending[0]
+        else:
+            running = [
+                item for item in self._tasks_for_entry(entry) if item.state == "running"
+            ]
+            task = running[0] if running else None
+            if task is None:
+                task = TaskState(
+                    key=entry,
+                    base_label=entry,
+                    display=entry,
+                    expected=False,
+                )
+                self.tasks.append(task)
+        task.begin(ts)
+        self.end_pending_since = None
+        self.connection_failed = False
+        self.start_failed_reason = ""
+
+    def complete_entry(self, entry: str, ts: datetime) -> None:
+        running = [
+            item for item in self._tasks_for_entry(entry) if item.state == "running"
+        ]
+        if not running:
+            return
+        running.sort(key=lambda item: item.start or ts)
+        running[0].complete(ts)
+
+    def fail_entry(self, entry: str, ts: datetime, reason: str = "") -> None:
+        running = [
+            item for item in self._tasks_for_entry(entry) if item.state == "running"
+        ]
+        if not running:
+            return
+        running.sort(key=lambda item: item.start or ts)
+        running[0].fail(ts, reason or "任务出错")
+        self.failure_times.append(ts)
+
+    def all_expected_done(self) -> bool:
+        expected = [item for item in self.tasks if item.expected]
+        return bool(expected) and all(
+            item.state in ("completed", "error") for item in expected
+        )
 
     def handle_event(self, event: GuiEvent, reason_finder: Optional[ReasonFinder] = None) -> None:
         ts = event.ts
@@ -1484,6 +2442,7 @@ class Run:
             "sanity_start": self.sanity_start,
             "sanity_end": self.sanity_end,
             "last_event_ts": iso(self.last_event_ts),
+            "screen_locked": self.screen_locked,
         }
 
     @classmethod
@@ -1514,10 +2473,16 @@ class Run:
             sanity_start=data.get("sanity_start", ""),
             sanity_end=data.get("sanity_end", ""),
             last_event_ts=parse_iso(data.get("last_event_ts")),
+            screen_locked=bool(data.get("screen_locked", False)),
         )
 
 
-def build_report(run: Run, cfg: Dict[str, Any]) -> Dict[str, Any]:
+def build_report(
+    run: Run,
+    cfg: Dict[str, Any],
+    project: Optional[str] = None,
+    instance: str = "",
+) -> Dict[str, Any]:
     status = run.status if run.status != "running" else run.classify()
     counts = run.counts()
     start = run.start_time or run.slot_time
@@ -1560,7 +2525,11 @@ def build_report(run: Run, cfg: Dict[str, Any]) -> Dict[str, Any]:
         if item["expected"] and item["state"] == "completed" and item["had_error"]
     ]
 
+    project_name = PROJECT_NAMES.get(project or "maa", "MAA")
     return {
+        "project": project or "",
+        "project_name": project_name,
+        "instance": instance,
         "slot_key": run.slot_key,
         "slot": run.slot_time.strftime("%H:%M"),
         "date": run.slot_time.strftime("%Y-%m-%d"),
@@ -1579,6 +2548,7 @@ def build_report(run: Run, cfg: Dict[str, Any]) -> Dict[str, Any]:
         "start_failed_reason": run.start_failed_reason,
         "interrupted_reason": run.interrupted_reason,
         "timed_out": run.timed_out,
+        "screen_locked": run.screen_locked,
         "sanity": (
             "%s → %s" % (run.sanity_start, run.sanity_end)
             if run.sanity_start and run.sanity_end
@@ -1603,7 +2573,12 @@ def task_icon(item: Dict[str, Any]) -> str:
 
 def report_to_text(report: Dict[str, Any]) -> str:
     icon, title, _ = STATUS_META.get(report["status"], ("•", report["status"], "grey"))
-    lines = ["%s MAA %s %s" % (icon, report["slot"], title)]
+    name = report.get("project_name") or "MAA"
+    instance = report.get("instance") or ""
+    if instance:
+        lines = ["%s %s · %s · %s %s" % (icon, name, instance, report["slot"], title)]
+    else:
+        lines = ["%s %s %s %s" % (icon, name, report["slot"], title)]
     lines.append(
         "%s – %s（%s）"
         % (report["start_clock"], report["end_clock"], fmt_duration(report["duration_seconds"]))
@@ -1627,6 +2602,12 @@ def report_to_text(report: Dict[str, Any]) -> str:
         lines.append("原因：%s" % report["start_failed_reason"])
     if report.get("interrupted_reason"):
         lines.append("中断：%s" % report["interrupted_reason"])
+    if report.get("screen_locked"):
+        lines.append("屏幕：检测到锁屏，可能无法操作游戏")
+    if report.get("close_game_fallback") == "closed":
+        lines.append("收尾：MaaEnd 未真正关闭游戏，已兜底结束进程")
+    elif report.get("close_game_fallback") == "failed":
+        lines.append("收尾：兜底关闭游戏失败，游戏可能仍在运行")
     if report["sanity"]:
         lines.append("理智：%s" % report["sanity"])
     return "\n".join(lines)
@@ -1708,7 +2689,18 @@ def report_headline(report: Dict[str, Any]) -> str:
     icon, title_text, _ = STATUS_META.get(
         report["status"], ("•", report["status"], "grey")
     )
-    title = "%s MAA %s %s" % (icon, report["slot"], title_text)
+    name = report.get("project_name") or "MAA"
+    instance = report.get("instance") or ""
+    if instance:
+        title = "%s %s · %s · %s %s" % (
+            icon,
+            name,
+            instance,
+            report["slot"],
+            title_text,
+        )
+    else:
+        title = "%s %s %s %s" % (icon, name, report["slot"], title_text)
     if report.get("late"):
         title += "（补跑）"
     return title
@@ -1753,7 +2745,10 @@ def build_update_payload(update: UpdateEvent, cfg: Dict[str, Any]) -> Dict[str, 
         if keyword and keyword not in content and keyword not in title:
             content += "\n\n" + keyword
 
-        note = "MAA 状态监控 · %s" % datetime.now().strftime("%Y-%m-%d %H:%M")
+        note = "%s 监控 · %s" % (
+            PROJECT_NAMES.get(update.project, "MAA"),
+            datetime.now().strftime("%Y-%m-%d %H:%M"),
+        )
         return {
             "msg_type": "interactive",
             "card": {
@@ -1774,7 +2769,11 @@ def build_update_payload(update: UpdateEvent, cfg: Dict[str, Any]) -> Dict[str, 
         }
 
     if provider == "bark":
-        return {"title": title, "body": text, "group": "MAA"}
+        return {
+            "title": title,
+            "body": text,
+            "group": report.get("project_name") or "MAA",
+        }
 
     if provider == "dingtalk":
         return {
@@ -1867,6 +2866,12 @@ def build_feishu_payload(report: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[st
                 lines.append("**中断**：%s" % report["interrupted_reason"])
             if report.get("timed_out"):
                 lines.append("**超时**：运行超过限制仍未结束")
+            if report.get("screen_locked"):
+                lines.append("**屏幕**：检测到锁屏，可能无法操作游戏")
+            if report.get("close_game_fallback") == "closed":
+                lines.append("**收尾**：MaaEnd 未真正关闭游戏，已兜底结束进程")
+            elif report.get("close_game_fallback") == "failed":
+                lines.append("**收尾**：兜底关闭游戏失败，游戏可能仍在运行")
             if report.get("sanity"):
                 lines.append("**理智**：%s" % report["sanity"])
             if report.get("failure_screenshot"):
@@ -1876,7 +2881,10 @@ def build_feishu_payload(report: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[st
         if keyword and keyword not in content and keyword not in title:
             content += "\n\n" + keyword
 
-        note = "MAA 状态监控 · %s" % datetime.now().strftime("%Y-%m-%d %H:%M")
+        note = "%s 监控 · %s" % (
+            report.get("project_name") or "MAA",
+            datetime.now().strftime("%Y-%m-%d %H:%M"),
+        )
         if report.get("log_path"):
             note += " · " + report["log_path"]
 
@@ -1934,6 +2942,9 @@ def build_feishu_payload(report: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[st
         "status": report["status"],
         "slot": report["slot"],
         "date": report["date"],
+        "project": report.get("project") or "maa",
+        "project_name": report.get("project_name") or "MAA",
+        "instance": report.get("instance") or "",
         "report": report,
     }
 
@@ -2058,6 +3069,7 @@ def default_state(now: datetime) -> Dict[str, Any]:
         "last_run": None,
         "last_update": None,
         "maa_app_version": "",
+        "instance": "",
     }
 
 
@@ -2096,6 +3108,8 @@ def append_history(report: Dict[str, Any]) -> None:
 
 
 class Watcher:
+    project = "maa"
+
     def __init__(self, cfg: Dict[str, Any], config_path: Path, dry_run: bool = False):
         self.cfg = cfg
         self.config_path = config_path
@@ -2103,7 +3117,8 @@ class Watcher:
         self.dry_run = dry_run or bool(cfg.get("runtime", {}).get("dry_run"))
         self.expected = load_expected_tasks(cfg)
         self.schedule = read_schedule(cfg)
-        self.state = load_state(STATE_PATH, datetime.now())
+        self.state_path = STATE_PATH
+        self.state = load_state(self.state_path, datetime.now())
         self.installed_at = parse_iso(self.state.get("installed_at")) or datetime.now()
         self.tail = GuiTail(expand_path(cfg["maa"]["gui_log"]))
         self.asst_tail = GuiTail(expand_path(cfg["maa"]["asst_log"]))
@@ -2122,9 +3137,25 @@ class Watcher:
         )
         self.pending_quit_slot: str = str(self.state.get("pending_quit_slot") or "")
         self.last_auto_check = 0.0
+        self.keeper = KeepAwake()
+        self.last_wake_attempt = 0.0
+        self.awake_until: Optional[datetime] = None
+        self.awake_capped_key = ""
         self._stop = False
 
     # -- 生命周期 ----------------------------------------------------------
+
+    def _save_state(self, run: Optional[Run] = None, tail: Optional[GuiTail] = None) -> None:
+        save_state(
+            getattr(self, "state_path", None) or STATE_PATH,
+            self.state,
+            run if run is not None else self.active,
+            tail or getattr(self, "tail", None),
+        )
+
+    def shutdown(self) -> None:
+        self.keeper.stop()
+        self._save_state()
 
     def setup(self) -> None:
         APP_SUPPORT.mkdir(parents=True, exist_ok=True)
@@ -2133,14 +3164,14 @@ class Watcher:
             log.error("无法读取 MAA 容器：%s (%s)", self.access_path, self.access_error)
             log.error(access_help_text())
         now = datetime.now()
-        if not STATE_PATH.exists():
+        if not self.state_path.exists():
             self.state = default_state(now)
             self.installed_at = now
             self._mark_past_slots_ignored(now)
             self.tail.seek_end()
             self.asst_tail.seek_end()
             self._init_maa_version(now)
-            save_state(STATE_PATH, self.state, None, self.tail)
+            self._save_state(None)
             log.info("首次启动，已跳过今天此前的时段")
             return
 
@@ -2165,7 +3196,7 @@ class Watcher:
             log.info("从日志接管运行中的任务：%s", self.active.slot_key)
         self.asst_tail.seek_end()
         self._init_maa_version(now)
-        save_state(STATE_PATH, self.state, self.active, self.tail)
+        self._save_state()
 
     def _init_maa_version(self, now: datetime) -> None:
         """记录 MAA 版本基线；跨版本升级时补发一次更新提醒。"""
@@ -2265,7 +3296,7 @@ class Watcher:
                 log.exception("主循环异常")
             time.sleep(max(1, int(self.cfg["policy"].get("poll_seconds", 2))))
         log.info("收到退出信号，已停止")
-        save_state(STATE_PATH, self.state, self.active, self.tail)
+        self.shutdown()
 
     # -- 策略参数 ----------------------------------------------------------
 
@@ -2291,6 +3322,70 @@ class Watcher:
     def _auto_controls_enabled(self) -> bool:
         # dry-run 阶段不实际启停 MAA，避免影响现有监控。
         return not self.dry_run
+
+    # -- 屏幕唤醒 ----------------------------------------------------------
+
+    def _wake_enabled(self) -> bool:
+        return bool(self.cfg["policy"].get("wake_screen", True))
+
+    def _wake_lead(self) -> int:
+        return int(self.cfg["policy"].get("wake_lead_seconds", 60))
+
+    def _keep_awake_enabled(self) -> bool:
+        return bool(self.cfg["policy"].get("keep_awake", True))
+
+    def _keep_awake_max(self) -> int:
+        return int(self.cfg["policy"].get("keep_awake_max_minutes", 240))
+
+    def _check_wake(self, now: datetime) -> None:
+        """定时窗口内唤醒显示器，并在运行期间保持唤醒。"""
+        if not self._wake_enabled():
+            if self.keeper.active:
+                log.info("已关闭屏幕唤醒，释放防睡眠")
+                self.keeper.stop()
+            return
+
+        window = wake_window_for(self.schedule, now, self._wake_lead(), self._grace())
+        if window is not None:
+            window_key = window[1]
+        elif self.active is not None:
+            window_key = "active-run"
+        else:
+            window_key = ""
+
+        if not window_key:
+            if self.keeper.active:
+                self.keeper.stop()
+            self.awake_until = None
+            self.awake_capped_key = ""
+            return
+
+        if self.awake_capped_key == window_key and not self.keeper.active:
+            return
+        if self.keeper.active and self.awake_until and now >= self.awake_until:
+            log.warning("保持唤醒达到上限（%s 分钟），已释放", self._keep_awake_max())
+            self.awake_capped_key = window_key
+            self.keeper.stop()
+            return
+
+        deadline = window[0] if window else now + timedelta(minutes=5)
+        if self.awake_until is None or deadline > self.awake_until:
+            cap = now + timedelta(minutes=max(1, self._keep_awake_max()))
+            self.awake_until = min(deadline, cap)
+
+        if now.timestamp() - self.last_wake_attempt >= 30:
+            self.last_wake_attempt = now.timestamp()
+            state = screen_state()
+            if state.get("locked"):
+                log.warning("屏幕已锁定：程序无法自动解锁，任务可能失败")
+            if state.get("awake") is False:
+                if wake_display():
+                    log.info("已唤醒显示器（%s）", window_key)
+                else:
+                    log.warning("唤醒显示器失败（%s）", window_key)
+
+        if self._keep_awake_enabled() and not self.keeper.active:
+            self.keeper.start()
 
     # -- 定时与 slot -------------------------------------------------------
 
@@ -2325,6 +3420,7 @@ class Watcher:
 
     def tick(self, now: datetime) -> None:
         self._refresh_schedule(now)
+        self._check_wake(now)
         self._check_auto_start(now)
         if not self.access_ok:
             if now.timestamp() - self.last_access_check >= 60:
@@ -2375,6 +3471,7 @@ class Watcher:
                 self._optional_labels(),
                 late=late,
             )
+            self.active.screen_locked = bool(screen_state().get("locked"))
             self.state.setdefault("handled_slots", {})[slot_key] = "running"
             log.info("检测到运行开始：%s", slot_key)
 
@@ -2627,7 +3724,7 @@ class Watcher:
         # 只保留最近 50 条，避免 state.json 无限增长。
         for old_key in list(handled)[:-50]:
             handled.pop(old_key, None)
-        save_state(STATE_PATH, self.state, self.active, self.tail)
+        self._save_state()
 
     def _should_notify_update(self) -> bool:
         if not self.feishu_ready:
@@ -2694,7 +3791,7 @@ class Watcher:
         else:
             self._clear_pending_quit()
 
-        save_state(STATE_PATH, self.state, None, self.tail)
+        self._save_state(None)
 
     def _should_notify(self, report: Dict[str, Any]) -> bool:
         if not self.feishu_ready:
@@ -2827,7 +3924,1003 @@ class Watcher:
         if time.time() - self.last_save < 10:
             return
         self.last_save = time.time()
-        save_state(STATE_PATH, self.state, self.active, self.tail)
+        self._save_state()
+
+
+
+class MaaEndWatcher(Watcher):
+    """终末地（MaaEnd / MXU）监控。"""
+
+    project = "maaend"
+
+    def __init__(self, cfg: Dict[str, Any], config_path: Path, dry_run: bool = False):
+        self.cfg = cfg
+        self.config_path = config_path
+        self.feishu_ready = feishu_configured(cfg)
+        self.dry_run = dry_run or bool(cfg.get("runtime", {}).get("dry_run"))
+        self.project_info = MaaEndProject(cfg)
+        self.instance = self._pick_instance()
+        self.instance_name = self.instance.name if self.instance else ""
+        self.expected = self._load_expected()
+        self.schedule = read_maaend_schedule(cfg)
+        self.paths = maaend_paths(cfg)
+        self.state_path = APP_SUPPORT / "state-maaend.json"
+        self.state = load_state(self.state_path, datetime.now())
+        self.installed_at = parse_iso(self.state.get("installed_at")) or datetime.now()
+        log_path = latest_maaend_log(self.paths["log_dir"]) or (
+            self.paths["log_dir"] / "missing.log"
+        )
+        self.tail = GuiTail(log_path)
+        self.core_tail = GuiTail(self.paths["log_dir"] / "maafw.log")
+        self.app_version = str(
+            self.state.get("maaend_version")
+            or self.project_info.interface.get("version")
+            or ""
+        )
+        self.access_ok, self.access_path, self.access_error = check_maaend_access(cfg)
+        self.last_access_check = 0.0
+        self.active: Optional[Run] = None
+        self.last_process_check: Optional[datetime] = None
+        self.maa_running: Optional[bool] = None
+        self.last_save = 0.0
+        self.last_schedule_refresh: Optional[datetime] = None
+        self.last_pending_flush = 0.0
+        self.pending_quit_at: Optional[datetime] = parse_iso(
+            self.state.get("pending_quit_at")
+        )
+        self.pending_quit_slot = str(self.state.get("pending_quit_slot") or "")
+        self.last_auto_check = 0.0
+        self.keeper = KeepAwake()
+        self.last_wake_attempt = 0.0
+        self.awake_until: Optional[datetime] = None
+        self.awake_capped_key = ""
+        self.pending_start: Optional[Dict[str, Any]] = None
+        self._run_instance_name = ""
+        self.buffered_core: List[MaaEndEvent] = []
+        self.last_core_error: Optional[Tuple[datetime, str]] = None
+        self.last_trigger: Optional[datetime] = None
+        self._seen_core: set = set()
+        self._stop = False
+
+    # -- 初始化辅助 --------------------------------------------------------
+
+    def _pick_instance(self) -> Optional[MaaEndInstance]:
+        wanted = str((self.cfg.get("maaend") or {}).get("instance") or "")
+        instance = self.project_info.instance(wanted)
+        if instance is None:
+            log.warning(
+                "没有找到 MaaEnd 实例 %s，可用实例：%s",
+                wanted or "(默认)",
+                ", ".join(item.name for item in self.project_info.instances) or "(无)",
+            )
+        return instance
+
+    def _load_expected(self) -> List[ExpectedTask]:
+        if self.instance is None:
+            return []
+        include = bool((self.cfg.get("maaend") or {}).get("include_closedown", True))
+        return self.project_info.expected_tasks(
+            self.instance, include_closedown=include
+        )
+
+    def _sync_app_tail(self) -> None:
+        path = latest_maaend_log(self.paths["log_dir"])
+        if path is None or path == self.tail.path:
+            return
+        self.tail = GuiTail(path)
+        log.info("切换 MaaEnd 日志：%s", path)
+
+    # -- 生命周期 ----------------------------------------------------------
+
+    def setup(self) -> None:
+        APP_SUPPORT.mkdir(parents=True, exist_ok=True)
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        self._sync_app_tail()
+        if not self.access_ok:
+            log.error("无法读取 MaaEnd 日志：%s (%s)", self.access_path, self.access_error)
+            log.error("请确认 MaaEnd 已安装并至少运行过一次：%s", self.paths["app"])
+        if (
+            str((self.cfg.get("maaend") or {}).get("start_mode") or "launch")
+            == "launch"
+            and self.schedule
+            and not self._has_schedule_policy()
+        ):
+            log.warning(
+                "终末地定时还没有同步到 MaaEnd，到点可能不会自动开始；"
+                "请在设置里点“同步到 MaaEnd”。"
+            )
+        now = datetime.now()
+        first_time = not self.state_path.exists()
+        if first_time:
+            self.state = default_state(now)
+            self.installed_at = now
+            self.state["maaend_version"] = str(
+                self.project_info.interface.get("version") or ""
+            )
+            self.state["maaend_resource_hash"] = self._resource_hash()
+            self._mark_past_slots_ignored(now)
+            self.tail.seek_end()
+            self.core_tail.seek_end()
+            self._save_state(None)
+            log.info("首次启动（终末地），已跳过今天此前的时段")
+            return
+
+        restored = False
+        active_data = self.state.get("active")
+        if active_data:
+            try:
+                self.active = Run.from_dict(active_data)
+                self.tail.offset = int(self.state.get("gui_offset") or 0)
+                ident = self.state.get("gui_ident")
+                if isinstance(ident, list) and len(ident) == 2:
+                    self.tail.ident = (int(ident[0]), int(ident[1]))
+                self.core_tail.offset = int(self.state.get("core_offset") or 0)
+                cident = self.state.get("core_ident")
+                if isinstance(cident, list) and len(cident) == 2:
+                    self.core_tail.ident = (int(cident[0]), int(cident[1]))
+                restored = True
+                log.info("恢复未完成的终末地运行：%s", self.active.slot_key)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("恢复终末地 active 失败：%s", exc)
+                self.active = None
+        if self.active is None:
+            self.active = self._bootstrap_active(now)
+        if self.active is None:
+            self.tail.seek_end()
+        else:
+            log.info("从日志接管终末地运行：%s", self.active.slot_key)
+        if not restored:
+            self.tail.seek_end()
+            self.core_tail.seek_end()
+        self._save_state()
+
+    def _bootstrap_active(self, now: datetime) -> Optional[Run]:
+        app_events = [
+            event
+            for event in (
+                parse_maaend_app_line(line)
+                for line in read_all_lines(self.tail.path)
+            )
+            if event
+        ]
+        start_index: Optional[int] = None
+        start_ts: Optional[datetime] = None
+        count = 0
+        for index, event in enumerate(app_events):
+            if event.kind == "run_start":
+                start_index = index
+                start_ts = event.ts
+                count = int(event.data.get("count") or 0)
+        if start_index is None or start_ts is None:
+            return None
+
+        entries: List[str] = []
+        for event in app_events[start_index:]:
+            if event.kind == "task_spec" and len(entries) < count:
+                entries.append(str(event.data.get("entry") or ""))
+            elif event.kind in ("run_done", "run_stopped", "start_failed"):
+                return None
+        if len(entries) < count:
+            return None
+        entries = [item for item in entries if item and not item.startswith("MXU_")]
+        if start_ts < self.installed_at:
+            return None
+        slot_info = self._slot_for_event(start_ts)
+        if not slot_info:
+            return None
+        slot_time, slot_key, late = slot_info
+        run = Run.create(
+            slot_key,
+            slot_time,
+            self._expected_from_entries(entries),
+            self._optional_labels(),
+            late=late,
+        )
+        run.start_time = start_ts
+        run.screen_locked = bool(screen_state().get("locked"))
+        self.active = run
+        for event in (
+            parse_maaend_core_line(line)
+            for line in read_all_lines(self.core_tail.path)
+        ):
+            if event and event.ts >= start_ts:
+                self._apply_core(event)
+        if run.all_expected_done():
+            self.active = None
+            return None
+        if now - (run.last_activity or start_ts) > timedelta(
+            minutes=self._hard_timeout()
+        ):
+            self.active = None
+            return None
+        return run
+
+    # -- 主循环 ------------------------------------------------------------
+
+    def tick(self, now: datetime) -> None:
+        self._refresh_schedule(now)
+        self._check_wake(now)
+        self._check_auto_start(now)
+        if not self.access_ok:
+            if now.timestamp() - self.last_access_check >= 60:
+                self.last_access_check = now.timestamp()
+                self.access_ok, self.access_path, self.access_error = (
+                    check_maaend_access(self.cfg)
+                )
+                if self.access_ok:
+                    log.info("MaaEnd 日志读取已恢复")
+                    self.expected = self._load_expected()
+                else:
+                    log.warning(
+                        "仍无法读取 MaaEnd 日志：%s (%s)",
+                        self.access_path,
+                        self.access_error,
+                    )
+            self._save_if_due(now)
+            return
+
+        self._sync_app_tail()
+        # 先读核心日志：任务终态比“运行结束”更可信，也避免 run_done 先到、
+        # 后续任务事件又把 end_pending 清掉。
+        for line in self.core_tail.read_new():
+            event = parse_maaend_core_line(line)
+            if event:
+                self._on_core_event(event, now)
+        for line in self.tail.read_new():
+            event = parse_maaend_app_line(line)
+            if event:
+                self._on_app_event(event, now)
+
+        self._check_version(now)
+        self._check_active(now)
+        self._check_pending_quit(now)
+        self._check_missed(now)
+        self._flush_pending(now)
+        self._save_if_due(now)
+
+    def _refresh_schedule(self, now: datetime) -> None:
+        if self.last_schedule_refresh and now - self.last_schedule_refresh < timedelta(
+            minutes=10
+        ):
+            return
+        self.last_schedule_refresh = now
+        try:
+            self.schedule = read_maaend_schedule(self.cfg)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("刷新终末地定时失败：%s", exc)
+
+    # -- 事件 --------------------------------------------------------------
+
+    def _on_app_event(self, event: MaaEndEvent, now: datetime) -> None:
+        kind = event.kind
+        if kind == "update":
+            if event.data.get("has_update"):
+                version = str(event.data.get("version") or "")
+                self._handle_update(
+                    UpdateEvent(
+                        kind="app",
+                        version=version,
+                        detail="MaaEnd 检测到新版本：%s" % (version or "未知"),
+                        ts=event.ts,
+                        source="更新检查",
+                        project="maaend",
+                    ),
+                    now,
+                )
+            return
+        if kind == "schedule_trigger":
+            self.last_trigger = event.ts
+            return
+        if kind == "run_start":
+            if self.active is not None:
+                return
+            count = int(event.data.get("count") or 0)
+            if count <= 0:
+                log.warning("终末地启动任务但任务数为 0，忽略")
+                return
+            self.pending_start = {
+                "ts": event.ts,
+                "count": count,
+                "entries": [],
+                "instance_id": str(event.data.get("instance_id") or ""),
+            }
+            return
+        if kind == "task_spec":
+            pending = self.pending_start
+            if pending is None:
+                return
+            if len(pending["entries"]) < pending["count"]:
+                pending["entries"].append(str(event.data.get("entry") or ""))
+                if len(pending["entries"]) >= pending["count"]:
+                    self._start_run_from_specs(pending, event.ts)
+            return
+        if kind == "start_failed":
+            reason = str(event.data.get("reason") or "任务启动失败")
+            if self.active is not None:
+                self.active.start_failed_reason = reason
+                return
+            self._start_failed_run(event.ts, reason, now)
+            return
+        if kind == "run_done":
+            if self.active is not None and self.active.end_pending_since is None:
+                self.active.end_time = event.ts
+                self.active.all_done = True
+                self.active.end_pending_since = event.ts
+            return
+        if kind == "run_stopped":
+            if self.active is not None and not self.active.all_done:
+                self.active.stopped = True
+                self.active.end_time = event.ts
+                self.active.end_pending_since = event.ts
+            return
+
+    def _expected_from_entries(self, entries: List[str]) -> List[ExpectedTask]:
+        out: List[ExpectedTask] = []
+        for entry in entries:
+            label = self.project_info.label_for_entry(entry)
+            out.append(ExpectedTask(key=entry, base_label=label, display=label))
+        return out
+
+    def _start_run_from_specs(
+        self, pending: Dict[str, Any], ts: datetime
+    ) -> None:
+        self.pending_start = None
+        self._seen_core = set()
+        instance_id = str(pending.get("instance_id") or "")
+        raw_entries = [
+            item
+            for item in pending.get("entries") or []
+            if item
+        ]
+        skipped = [item for item in raw_entries if item.startswith("MXU_")]
+        if skipped:
+            # MXU_KILLPROC 会杀掉 MaaEnd 自己，永远不会返回终态，不能算任务。
+            log.info("过滤 MXU 内部任务：%s", "、".join(skipped))
+        entries = [item for item in raw_entries if not item.startswith("MXU_")]
+
+        slot_info = self._slot_for_event(ts)
+        if slot_info:
+            slot_time, slot_key, late = slot_info
+            if self.instance is not None and instance_id and instance_id != self.instance.id:
+                log.info("终末地运行属于其他实例（%s），忽略", instance_id)
+                return
+        else:
+            if not bool(self.cfg["policy"].get("notify_manual_runs", False)):
+                log.info("终末地有任务启动，但不在定时窗口内，忽略本次运行")
+                return
+            # policy.notify_manual_runs：手动开始的运行也生成报告，允许任意实例
+            slot_time = ts
+            slot_key = "manual-" + ts.strftime("%Y-%m-%dT%H:%M:%S")
+            late = False
+            log.info("检测到手动运行的终末地任务，生成报告：%s", slot_key)
+
+        run_instance_name = self.instance_name
+        if self.instance is not None and instance_id and instance_id != self.instance.id:
+            found = next(
+                (item for item in self.project_info.instances if item.id == instance_id),
+                None,
+            )
+            if found is not None:
+                run_instance_name = found.name
+        self._run_instance_name = run_instance_name
+        expected = self._expected_from_entries(entries) or self.expected
+        run = Run.create(
+            slot_key,
+            slot_time,
+            expected,
+            self._optional_labels(),
+            late=late,
+        )
+        run.start_time = ts
+        run.screen_locked = bool(screen_state().get("locked"))
+        self.active = run
+        self.state.setdefault("handled_slots", {})[slot_key] = "running"
+        log.info("检测到终末地运行开始：%s（%d 个任务）", slot_key, len(expected))
+        for buffered in self.buffered_core:
+            if buffered.ts >= ts:
+                self._apply_core(buffered)
+        self.buffered_core = []
+        self._check_all_done(ts)
+
+    def _start_failed_run(self, ts: datetime, reason: str, now: datetime) -> None:
+        self.pending_start = None
+        self._seen_core = set()
+        slot_info = self._slot_for_event(ts)
+        if not slot_info:
+            log.warning("终末地启动失败（不在定时窗口内）：%s", reason)
+            return
+        slot_time, slot_key, late = slot_info
+        run = Run.create(
+            slot_key,
+            slot_time,
+            self.expected,
+            self._optional_labels(),
+            late=late,
+        )
+        run.start_time = ts
+        run.end_time = ts
+        run.connection_failed = True
+        run.start_failed_reason = reason
+        run.end_pending_since = ts
+        run.screen_locked = bool(screen_state().get("locked"))
+        self.active = run
+        self.state.setdefault("handled_slots", {})[slot_key] = "running"
+        log.warning("终末地启动失败：%s（%s）", slot_key, reason)
+
+    def _on_core_event(self, event: MaaEndEvent, now: datetime) -> None:
+        if event.kind in ("task_started", "task_completed", "task_failed"):
+            task_id = int(event.data.get("task_id") or 0)
+            key = (task_id, event.kind)
+            if key in self._seen_core:
+                return
+            self._seen_core.add(key)
+        if self.active is None:
+            if event.kind in ("task_started", "task_completed", "task_failed"):
+                self.buffered_core.append(event)
+                del self.buffered_core[:-200]
+            if event.kind == "core_error":
+                self.last_core_error = (event.ts, str(event.data.get("message") or ""))
+            return
+        self._apply_core(event)
+
+    def _apply_core(self, event: MaaEndEvent) -> None:
+        run = self.active
+        if run is None:
+            return
+        if event.kind == "core_error":
+            self.last_core_error = (event.ts, str(event.data.get("message") or ""))
+            return
+        entry = str(event.data.get("entry") or "")
+        if not entry or entry.startswith("MXU_"):
+            # MXU 内部任务（例如 MXU_KILLPROC 杀掉自己）不进入报告。
+            return
+        if event.kind == "task_started":
+            run.begin_entry(entry, event.ts)
+        elif event.kind == "task_completed":
+            reason = str(event.data.get("reason") or "")
+            if reason == "cancelled" and not run.all_expected_done():
+                run.fail_entry(entry, event.ts, "任务被取消")
+            else:
+                run.complete_entry(entry, event.ts)
+        elif event.kind == "task_failed":
+            run.fail_entry(
+                entry,
+                event.ts,
+                self._reason_text(str(event.data.get("reason") or ""), event.ts),
+            )
+        self._check_all_done(event.ts)
+
+    def _reason_text(self, raw: str, ts: datetime) -> str:
+        mapping = {
+            "recognition_timeout": "图像识别超时",
+            "action_failed": "任务动作失败",
+            "cancelled": "任务被取消",
+            "unknown": "任务出错",
+        }
+        text = mapping.get(raw, "")
+        if text:
+            return text
+        if self.last_core_error:
+            err_ts, message = self.last_core_error
+            if abs((ts - err_ts).total_seconds()) <= 60 and message:
+                for needle, label in REASON_PATTERNS:
+                    if needle.lower() in message.lower():
+                        return label
+                return message[:100]
+        return "任务出错"
+
+    def _check_all_done(self, ts: datetime) -> None:
+        run = self.active
+        if run is None:
+            return
+        if run.all_expected_done() and run.end_pending_since is None:
+            run.all_done = True
+            run.end_time = ts
+            run.end_pending_since = ts
+            log.info("终末地任务已全部结束，等待收尾")
+
+    # -- 版本 / 心跳 / 超时 -------------------------------------------------
+
+    def _resource_hash(self) -> str:
+        resources = self.project_info.interface.get("resource") or []
+        if isinstance(resources, list) and resources and isinstance(resources[0], dict):
+            return str(resources[0].get("hash") or "")
+        return ""
+
+    def _check_version(self, now: datetime) -> None:
+        current = str(self.project_info.interface.get("version") or "")
+        previous = str(self.state.get("maaend_version") or "")
+        if current and not previous:
+            self.state["maaend_version"] = current
+        elif current and previous and current != previous:
+            self.state["maaend_version"] = current
+            self._handle_update(
+                UpdateEvent(
+                    kind="app",
+                    version=current,
+                    detail="MaaEnd 已从 %s 更新到 %s" % (previous, current),
+                    ts=now,
+                    source="interface.json: %s" % current,
+                    project="maaend",
+                ),
+                now,
+            )
+        current_hash = self._resource_hash()
+        previous_hash = str(self.state.get("maaend_resource_hash") or "")
+        if current_hash and not previous_hash:
+            self.state["maaend_resource_hash"] = current_hash
+        elif current_hash and previous_hash and current_hash != previous_hash:
+            self.state["maaend_resource_hash"] = current_hash
+            self._handle_update(
+                UpdateEvent(
+                    kind="resource",
+                    version=current_hash[:8],
+                    detail="MaaEnd 资源已更新（%s）" % current_hash[:8],
+                    ts=now,
+                    source="interface.json: resource hash",
+                    project="maaend",
+                ),
+                now,
+            )
+
+    def _heartbeat(self) -> Optional[datetime]:
+        latest: Optional[datetime] = None
+        for path in (self.tail.path, self.core_tail.path):
+            try:
+                mtime = datetime.fromtimestamp(path.stat().st_mtime)
+            except OSError:
+                continue
+            if latest is None or mtime > latest:
+                latest = mtime
+        return latest
+
+    def _check_active(self, now: datetime) -> None:
+        run = self.active
+        if run is None:
+            if self.pending_start and (now - self.pending_start["ts"]).total_seconds() > 60:
+                log.warning("终末地任务已提交，但核心 60 秒内没有开始执行")
+                self.pending_start = None
+            return
+
+        heartbeat = self._heartbeat()
+        if heartbeat and (run.last_activity is None or heartbeat > run.last_activity):
+            run.last_activity = heartbeat
+
+        if run.end_pending_since:
+            if (now - run.end_pending_since).total_seconds() >= 2:
+                self._finalize(run, now)
+            return
+
+        if run.start_time is None:
+            run.start_time = now
+        if run.all_expected_done():
+            self._check_all_done(now)
+            return
+
+        idle = (now - (run.last_activity or run.start_time or now)).total_seconds()
+        if idle > self._idle_timeout() * 60:
+            if run.idle_suspect_since is None:
+                run.idle_suspect_since = now
+                log.warning(
+                    "终末地运行 %s 超过 %d 分钟没有日志",
+                    run.slot_key,
+                    self._idle_timeout(),
+                )
+            elif (now - run.idle_suspect_since).total_seconds() >= 60:
+                run.timed_out = True
+                run.end_time = run.last_activity or now
+                log.warning("终末地运行 %s 判定为卡死", run.slot_key)
+                self._finalize(run, now)
+                return
+        else:
+            run.idle_suspect_since = None
+
+        elapsed = (now - (run.start_time or now)).total_seconds()
+        if elapsed > self._hard_timeout() * 60:
+            run.timed_out = True
+            run.end_time = run.last_activity or now
+            log.warning("终末地运行 %s 超过硬超时", run.slot_key)
+            self._finalize(run, now)
+            return
+
+        if (
+            self.last_process_check is None
+            or (now - self.last_process_check).total_seconds() >= 30
+        ):
+            self.last_process_check = now
+            self.maa_running = self._maa_running()
+            if self.maa_running is False and (
+                now - (run.last_activity or now)
+            ).total_seconds() > 60:
+                run.interrupted_reason = "MaaEnd 进程已退出"
+                run.end_time = run.last_activity or now
+                log.warning("终末地运行 %s 期间 MaaEnd 进程退出", run.slot_key)
+                self._finalize(run, now)
+
+    # -- 自动启停 ----------------------------------------------------------
+
+    def _check_auto_start(self, now: datetime) -> None:
+        if not self._auto_controls_enabled():
+            return
+        if str((self.cfg.get("maaend") or {}).get("start_mode") or "monitor") != "launch":
+            return
+        if now.timestamp() - self.last_auto_check < 10:
+            return
+        self.last_auto_check = now.timestamp()
+
+        due = auto_start_due(now, self.schedule, self._auto_start_lead())
+        if not due:
+            return
+        _, key = due
+        if self.last_trigger and abs((now - self.last_trigger).total_seconds()) <= 30:
+            log.info("检测到 MaaEnd 自己已经触发，跳过拉起")
+            return
+        auto_started = self.state.setdefault("auto_started", {})
+        if key in auto_started:
+            last_attempt = parse_iso(auto_started.get(key))
+            if last_attempt and now - last_attempt < timedelta(seconds=60):
+                return
+        running = self._maa_running()
+        if running is False:
+            log.info("MaaEnd 未运行，自动启动（%s）", key)
+            if self._open_maa():
+                auto_started[key] = iso(now)
+                for old_key in sorted(auto_started.keys())[:-30]:
+                    auto_started.pop(old_key, None)
+        elif running:
+            log.info("MaaEnd 已在运行，不重复拉起（%s）", key)
+
+    def _open_maa(self) -> bool:
+        # 与 MAA 保持一致：只提前拉起应用，真正开始任务由 MaaEnd 自己的定时策略触发。
+        app_path = str((self.cfg.get("maaend") or {}).get("app_path") or MAAEND_APP_PATH)
+        args = ["/usr/bin/open", "-a", app_path]
+        try:
+            proc = subprocess.run(
+                args,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=20,
+            )
+            if proc.returncode == 0:
+                log.info("已请求启动 MaaEnd（等待应用内定时触发）")
+                return True
+            log.warning("启动 MaaEnd 失败，open 返回 %s", proc.returncode)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("启动 MaaEnd 异常：%s", exc)
+        return False
+
+    def _quit_maa(self) -> None:
+        script = 'tell application id "com.maaend.app" to quit'
+        try:
+            proc = subprocess.run(
+                ["/usr/bin/osascript", "-e", script],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=20,
+                text=True,
+            )
+            if proc.returncode == 0:
+                log.info("已请求 MaaEnd 退出")
+                self.maa_running = False
+                self.last_process_check = None
+                return
+            log.warning(
+                "AppleScript 退出 MaaEnd 失败：%s",
+                (proc.stderr or "").strip()[:200],
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("AppleScript 退出 MaaEnd 异常：%s", exc)
+
+        app_path = str((self.cfg.get("maaend") or {}).get("app_path") or MAAEND_APP_PATH)
+        try:
+            subprocess.run(
+                ["/usr/bin/pkill", "-TERM", "-f", app_path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+            log.info("已发送 SIGTERM 给 MaaEnd")
+            self.maa_running = False
+            self.last_process_check = None
+        except Exception as exc:  # noqa: BLE001
+            log.warning("发送 SIGTERM 给 MaaEnd 失败：%s", exc)
+
+    def _maa_running(self) -> Optional[bool]:
+        app_path = str((self.cfg.get("maaend") or {}).get("app_path") or MAAEND_APP_PATH)
+        try:
+            proc = subprocess.run(
+                ["/usr/bin/pgrep", "-f", app_path],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            )
+            return proc.returncode == 0
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _has_schedule_policy(self) -> bool:
+        if self.instance is None:
+            return False
+        for policy in self.instance.policies:
+            if policy.get("enabled") and policy.get("times"):
+                return True
+        return False
+
+    # -- PlayCover 关游戏兜底（FIXME(maaend-upstream)，上游修复后删除） ----
+
+    def _game_pids(self) -> List[int]:
+        pattern = str(
+            expand_path(
+                (self.cfg.get("maaend") or {}).get("game_process_pattern")
+                or MAAEND_PLAYCOVER_GAME
+            )
+        )
+        try:
+            proc = subprocess.run(
+                ["/usr/bin/pgrep", "-f", pattern],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                text=True,
+            )
+        except Exception:  # noqa: BLE001
+            return []
+        return [int(item) for item in (proc.stdout or "").split() if item.isdigit()]
+
+    def _terminate_game(self) -> bool:
+        pids = self._game_pids()
+        if not pids:
+            return True
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            if not self._game_pids():
+                return True
+            time.sleep(0.2)
+        for pid in self._game_pids():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        time.sleep(0.3)
+        return not self._game_pids()
+
+    def _maybe_close_game(self, run: Run) -> str:
+        """返回 not_running / closed / failed / ""。
+
+        MaaEnd 的 CloseGamePlayCover 完成不代表游戏真的退出，这里做二次确认。
+        """
+        if not MAAEND_UPSTREAM_CLOSE_GAME_BROKEN:
+            return ""
+        section = self.cfg.get("maaend") or {}
+        if not bool(section.get("close_game_fallback", True)):
+            return ""
+        close_tasks = [
+            task
+            for task in run.tasks
+            if task.expected and task.key == "CloseGamePlayCover"
+        ]
+        if not close_tasks or not all(task.state == "completed" for task in close_tasks):
+            return ""
+        if self.dry_run:
+            log.info("dry-run：跳过 PlayCover 关游戏兜底")
+            return ""
+        if not self._game_pids():
+            return "not_running"
+        log.warning(
+            "MaaEnd CloseGamePlayCover 已完成，但 PlayCover 游戏进程仍在，执行兜底关闭"
+        )
+        if self._terminate_game():
+            log.info("兜底关闭 PlayCover 游戏成功")
+            return "closed"
+        log.warning("兜底关闭 PlayCover 游戏失败")
+        return "failed"
+
+    # -- 结束与推送 --------------------------------------------------------
+
+    def _finalize(self, run: Run, now: datetime) -> None:
+        if run.end_time is None:
+            run.end_time = run.last_activity or now
+        run.status = run.classify()
+        close_game = self._maybe_close_game(run)
+        report = build_report(
+            run,
+            self.cfg,
+            project="maaend",
+            instance=self._run_instance_name or self.instance_name,
+        )
+        report["log_path"] = str(self.tail.path)
+        if close_game:
+            report["close_game_fallback"] = close_game
+        key = run.slot_key
+
+        log.info(
+            "终末地运行结束：%s status=%s %d/%d 完成",
+            key,
+            run.status,
+            report["counts"]["completed"],
+            report["counts"]["total"],
+        )
+
+        if self._should_notify(report):
+            payload = build_feishu_payload(report, self.cfg)
+            if self.dry_run:
+                log.info("dry-run：%s", json.dumps(payload, ensure_ascii=False))
+                self.state.setdefault("handled_slots", {})[key] = "dry_run"
+            else:
+                try:
+                    send_feishu(payload, self.cfg)
+                    self.state.setdefault("handled_slots", {})[key] = "sent"
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("推送失败，进入待发送队列：%s", exc)
+                    self._enqueue_pending(key, payload)
+                    self.state.setdefault("handled_slots", {})[key] = "pending"
+        else:
+            self.state.setdefault("handled_slots", {})[key] = "ignored"
+
+        self.state["last_run"] = report
+        append_history(report)
+        self.active = None
+        self.pending_start = None
+        self._run_instance_name = ""
+
+        if self._auto_controls_enabled() and bool(
+            self.cfg["policy"].get("auto_quit_maa", False)
+        ):
+            delay = max(0, self._auto_quit_delay())
+            self.pending_quit_at = datetime.now() + timedelta(seconds=delay)
+            self.pending_quit_slot = key
+            self.state["pending_quit_at"] = iso(self.pending_quit_at)
+            self.state["pending_quit_slot"] = key
+            log.info("将在 %ss 后自动退出 MaaEnd", delay)
+        else:
+            self._clear_pending_quit()
+
+        self._save_state(None)
+
+    def _check_missed(self, now: datetime) -> None:
+        handled = self.state.setdefault("handled_slots", {})
+        for hour, minute in self.schedule:
+            slot = datetime(now.year, now.month, now.day, hour, minute)
+            key = slot.strftime("%Y-%m-%dT%H:%M")
+            if key in handled:
+                continue
+            if self.active and self.active.slot_key == key:
+                continue
+            if now < slot + timedelta(minutes=self._grace()):
+                continue
+            if slot < self.installed_at:
+                handled[key] = "ignored"
+                continue
+
+            reason = (
+                "MaaEnd 进程未运行"
+                if self._maa_running() is False
+                else "无日志活动（应用内定时未触发，或屏幕未唤醒）"
+            )
+            report = {
+                "project": "maaend",
+                "project_name": PROJECT_NAMES["maaend"],
+                "instance": self.instance_name,
+                "slot_key": key,
+                "slot": slot.strftime("%H:%M"),
+                "date": slot.strftime("%Y-%m-%d"),
+                "status": "missed",
+                "late": False,
+                "start": slot.strftime("%Y-%m-%d %H:%M:%S"),
+                "end": (slot + timedelta(minutes=self._grace())).strftime(
+                    "%Y-%m-%d %H:%M:%S"
+                ),
+                "start_clock": slot.strftime("%H:%M:%S"),
+                "end_clock": (slot + timedelta(minutes=self._grace())).strftime(
+                    "%H:%M:%S"
+                ),
+                "duration_seconds": self._grace() * 60,
+                "tasks": [],
+                "counts": {
+                    "total": 0,
+                    "completed": 0,
+                    "failed": 0,
+                    "not_run": 0,
+                    "optional_failed": 0,
+                },
+                "failed_displays": [],
+                "not_run_displays": [],
+                "retried_displays": [],
+                "start_failed_reason": "",
+                "interrupted_reason": "",
+                "timed_out": False,
+                "sanity": "",
+                "screen_locked": False,
+                "failure_screenshot": "",
+                "log_path": str(self.tail.path),
+                "missed_body": reason,
+            }
+            log.warning("未检测到终末地运行：%s（%s）", key, reason)
+            if self._should_notify(report):
+                payload = build_feishu_payload(report, self.cfg)
+                if self.dry_run:
+                    log.info("dry-run missed：%s", json.dumps(payload, ensure_ascii=False))
+                    handled[key] = "dry_run"
+                else:
+                    try:
+                        send_feishu(payload, self.cfg)
+                        handled[key] = "sent"
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("漏跑推送失败：%s", exc)
+                        self._enqueue_pending(key, payload)
+                        handled[key] = "pending"
+            else:
+                handled[key] = "ignored"
+            append_history(report)
+            self.state["last_run"] = report
+
+    # -- 保存 --------------------------------------------------------------
+
+    def _save_state(
+        self, run: Optional[Run] = None, tail: Optional[GuiTail] = None
+    ) -> None:
+        state = self.state
+        active = run if run is not None else self.active
+        state["active"] = active.to_dict() if active else None
+        state["instance"] = self.instance_name
+        state["gui_offset"] = self.tail.offset
+        state["gui_ident"] = list(self.tail.ident) if self.tail.ident else None
+        state["core_offset"] = self.core_tail.offset
+        state["core_ident"] = list(self.core_tail.ident) if self.core_tail.ident else None
+        write_json_atomic(self.state_path, state)
+
+
+class Runner:
+    """多个项目共用一个进程时，按 tick 依次推进。"""
+
+    def __init__(self, runtimes: List[Watcher]):
+        self.runtimes = runtimes
+        self._stop = False
+        self.poll_seconds = 2
+        if runtimes:
+            self.poll_seconds = max(
+                1, int(runtimes[0].cfg["policy"].get("poll_seconds", 2))
+            )
+
+    def stop(self, *_args: Any) -> None:
+        self._stop = True
+        for runtime in self.runtimes:
+            runtime.stop()
+
+    def run_forever(self) -> None:
+        for runtime in self.runtimes:
+            runtime.setup()
+        signal.signal(signal.SIGTERM, self.stop)
+        signal.signal(signal.SIGINT, self.stop)
+        log.info(
+            "开始监控 %d 个项目：%s",
+            len(self.runtimes),
+            "、".join(
+                "%s(%s)"
+                % (
+                    PROJECT_NAMES.get(runtime.project, runtime.project),
+                    ", ".join("%02d:%02d" % item for item in runtime.schedule)
+                    or "无定时",
+                )
+                for runtime in self.runtimes
+            ),
+        )
+        while not self._stop:
+            now = datetime.now()
+            for runtime in self.runtimes:
+                try:
+                    runtime.tick(now)
+                except Exception:  # noqa: BLE001
+                    log.exception("%s 主循环异常", runtime.project)
+            time.sleep(self.poll_seconds)
+        log.info("收到退出信号，已停止")
+        for runtime in self.runtimes:
+            runtime.shutdown()
 
 
 # ---------------------------------------------------------------------------
@@ -2878,6 +4971,111 @@ def replay_run(
     return report
 
 
+def replay_maaend_run(
+    cfg: Dict[str, Any],
+    start: datetime,
+    end: datetime,
+    slot_label: str,
+) -> Optional[Dict[str, Any]]:
+    project = MaaEndProject(cfg)
+    instance = project.instance(str((cfg.get("maaend") or {}).get("instance") or ""))
+    paths = maaend_paths(cfg)
+    log_dir = paths["log_dir"]
+    candidates = sorted(log_dir.glob("%s-*.log" % start.strftime("%Y-%m-%d")))
+    if not candidates:
+        latest = latest_maaend_log(log_dir)
+        candidates = [latest] if latest else []
+    if not candidates:
+        return None
+    app_events = []
+    for path in candidates:
+        for line in read_all_lines(path):
+            event = parse_maaend_app_line(line)
+            if event and start <= event.ts <= end:
+                app_events.append(event)
+    app_events.sort(key=lambda item: item.ts)
+    start_event = None
+    for event in app_events:
+        if event.kind == "run_start":
+            start_event = event
+    if start_event is None:
+        return None
+    instance_id = str(start_event.data.get("instance_id") or "")
+    if instance_id:
+        found = next(
+            (item for item in project.instances if item.id == instance_id), None
+        )
+        if found is not None:
+            instance = found
+    entries: List[str] = []
+    count = int(start_event.data.get("count") or 0)
+    for event in app_events:
+        if event.ts < start_event.ts:
+            continue
+        if event.kind == "task_spec" and len(entries) < count:
+            entries.append(str(event.data.get("entry") or ""))
+    entries = [item for item in entries if item and not item.startswith("MXU_")]
+    expected = [
+        ExpectedTask(
+            key=entry,
+            base_label=project.label_for_entry(entry),
+            display=project.label_for_entry(entry),
+        )
+        for entry in entries
+    ]
+    if not expected and instance is not None:
+        expected = project.expected_tasks(instance)
+    run = Run.create(
+        slot_key=start_event.ts.strftime("%Y-%m-%dT%H:%M"),
+        slot_time=start_event.ts,
+        expected=expected,
+        optional_labels=[str(x) for x in cfg["policy"].get("optional_tasks") or []],
+    )
+    run.start_time = start_event.ts
+    seen = set()
+    for line in read_all_lines(paths["log_dir"] / "maafw.log"):
+        event = parse_maaend_core_line(line)
+        if not event or not (start_event.ts <= event.ts <= end):
+            continue
+        if event.kind in ("task_started", "task_completed", "task_failed"):
+            key = (int(event.data.get("task_id") or 0), event.kind)
+            if key in seen:
+                continue
+            seen.add(key)
+        entry = str(event.data.get("entry") or "")
+        if not entry or entry.startswith("MXU_"):
+            continue
+        if event.kind == "task_started":
+            run.begin_entry(entry, event.ts)
+        elif event.kind == "task_completed":
+            run.complete_entry(entry, event.ts)
+        elif event.kind == "task_failed":
+            reason = {
+                "recognition_timeout": "图像识别超时",
+                "action_failed": "任务动作失败",
+                "cancelled": "任务被取消",
+            }.get(str(event.data.get("reason") or ""), "任务出错")
+            run.fail_entry(entry, event.ts, reason)
+    if not run.end_pending_since:
+        if run.all_expected_done():
+            run.all_done = True
+            run.end_time = run.last_activity or end
+        else:
+            run.timed_out = True
+    if run.end_time is None:
+        run.end_time = run.last_activity or end
+    run.status = run.classify()
+    report = build_report(
+        run,
+        cfg,
+        project="maaend",
+        instance=instance.name if instance else "",
+    )
+    report["log_path"] = str(candidates[-1])
+    report["slot"] = slot_label
+    return report
+
+
 def cmd_replay(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     if args.from_time:
         start = parse_datetime_arg(args.from_time)
@@ -2885,12 +5083,14 @@ def cmd_replay(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         day = datetime.strptime(args.date, "%Y-%m-%d")
         hour, minute = [int(x) for x in args.slot.split(":", 1)]
         start = datetime(day.year, day.month, day.day, hour, minute)
+    project = getattr(args, "project", "") or "maa"
     if args.to_time:
         end = parse_datetime_arg(args.to_time)
     else:
         end = start + timedelta(minutes=int(cfg["policy"].get("hard_timeout_minutes", 180)))
         next_slot = None
-        for hour, minute in read_schedule(cfg):
+        schedule = read_maaend_schedule(cfg) if project == "maaend" else read_schedule(cfg)
+        for hour, minute in schedule:
             candidate = datetime(start.year, start.month, start.day, hour, minute)
             if candidate > start:
                 next_slot = candidate
@@ -2898,9 +5098,12 @@ def cmd_replay(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         if next_slot and next_slot < end:
             end = next_slot
 
-    report = replay_run(cfg, start, end, start.strftime("%H:%M"))
+    if project == "maaend":
+        report = replay_maaend_run(cfg, start, end, start.strftime("%H:%M"))
+    else:
+        report = replay_run(cfg, start, end, start.strftime("%H:%M"))
     if report is None:
-        print("指定时间范围内没有找到 MAA 日志。")
+        print("指定时间范围内没有找到日志。")
         return 1
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -2918,6 +5121,48 @@ def cmd_replay(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
 
 def cmd_test(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     now = datetime.now()
+    projects = cfg.get("projects") or ["maa"]
+    if "maa" not in projects and "maaend" in projects:
+        project = MaaEndProject(cfg)
+        instance = project.instance(
+            str((cfg.get("maaend") or {}).get("instance") or "")
+        )
+        samples = [
+            "VisitFriendsMain",
+            "DijiangRewards",
+            "ProtocolSpaceSchedule",
+            "DailyRewardStart",
+        ]
+        run = Run.create(
+            now.strftime("%Y-%m-%dT%H:%M"),
+            now,
+            [
+                ExpectedTask(
+                    key=entry,
+                    base_label=project.label_for_entry(entry),
+                    display=project.label_for_entry(entry),
+                )
+                for entry in samples
+            ],
+        )
+        run.start_time = now - timedelta(minutes=12, seconds=5)
+        run.end_time = now
+        run.all_done = True
+        for index, task in enumerate(run.tasks):
+            task.begin(run.start_time + timedelta(minutes=index))
+            task.complete(run.start_time + timedelta(minutes=index + 1))
+        report = build_report(
+            run, cfg, project="maaend", instance=instance.name if instance else ""
+        )
+        report["log_path"] = str(maaend_paths(cfg)["log_dir"])
+        payload = build_feishu_payload(report, cfg)
+        if args.dry_run:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+        send_feishu(payload, cfg)
+        print("测试消息已发送。")
+        return 0
+
     run = Run.create(
         now.strftime("%Y-%m-%dT%H:%M"),
         now,
@@ -2990,7 +5235,7 @@ def cmd_doctor(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             time.sleep(3)
             text = Path(out_path).read_text(encoding="utf-8", errors="replace")
             print(text)
-            launchd_ok = "MAA 日志权限：OK" in text
+            launchd_ok = ("MAA 日志权限：OK" in text) or ("MaaEnd 日志：OK" in text)
         finally:
             subprocess.run(
                 ["/bin/launchctl", "remove", label],
@@ -3004,36 +5249,147 @@ def cmd_doctor(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
                 pass
         return 0 if launchd_ok else 1
 
-    ok, path, error = check_maa_access(cfg)
+    projects = cfg.get("projects") or ["maa"]
     print("Python：%s" % sys.executable)
     print("Python.app：%s" % python_app_path())
-    print("MAA 容器：%s" % MAA_CONTAINER)
-    if ok:
-        print("MAA 日志权限：OK")
-    else:
-        print("MAA 日志权限：DENIED")
-        print("  路径：%s" % path)
-        print("  错误：%s" % error)
-        print()
-        print(access_help_text())
-        if args.open_settings:
-            subprocess.run(
-                [
-                    "/usr/bin/open",
-                    "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
-                ],
-                check=False,
+    ok = True
+    if "maa" in projects:
+        ok, path, error = check_maa_access(cfg)
+        print("MAA 容器：%s" % MAA_CONTAINER)
+        if ok:
+            print("MAA 日志权限：OK")
+        else:
+            print("MAA 日志权限：DENIED")
+            print("  路径：%s" % path)
+            print("  错误：%s" % error)
+            print()
+            print(access_help_text())
+            if args.open_settings:
+                subprocess.run(
+                    [
+                        "/usr/bin/open",
+                        "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles",
+                    ],
+                    check=False,
+                )
+        print(
+            "MAA 定时：%s"
+            % ", ".join("%02d:%02d" % item for item in read_schedule(cfg))
+        )
+    if "maaend" in projects:
+        ok_end, path_end, error_end = check_maaend_access(cfg)
+        print("MaaEnd 日志：%s" % ("OK" if ok_end else "DENIED"))
+        if not ok_end:
+            print("  路径：%s" % path_end)
+            print("  错误：%s" % error_end)
+        else:
+            instance = MaaEndProject(cfg).instance(
+                str((cfg.get("maaend") or {}).get("instance") or "")
             )
+            print("MaaEnd 实例：%s" % (instance.name if instance else "未找到"))
+            print(
+                "MaaEnd 定时：%s"
+                % (
+                    ", ".join(
+                        "%02d:%02d" % item for item in read_maaend_schedule(cfg)
+                    )
+                    or "未配置"
+                )
+            )
+        ok = ok and ok_end
     if feishu_configured(cfg):
         print("飞书 Webhook：已配置")
     else:
         print("飞书 Webhook：未配置（当前只会写日志，不会发消息）")
-    print("定时：%s" % ", ".join("%02d:%02d" % item for item in read_schedule(cfg)))
-    print("状态文件：%s" % STATE_PATH)
+    state = screen_state()
+    print("屏幕：%s" % screen_state_text(state))
+    print(
+        "自动唤醒：%s（提前 %ss）"
+        % (
+            "开启" if cfg["policy"].get("wake_screen", True) else "关闭",
+            cfg["policy"].get("wake_lead_seconds", 60),
+        )
+    )
+    if Path(CAFFEINATE_BIN).exists():
+        print("防睡眠：caffeinate 可用")
+    else:
+        print("防睡眠：找不到 %s" % CAFFEINATE_BIN)
+    if "maa" in projects:
+        print("状态文件：%s" % STATE_PATH)
+    if "maaend" in projects:
+        print("终末地状态文件：%s" % (APP_SUPPORT / "state-maaend.json"))
     return 0 if ok else 1
 
 
+def cmd_wake(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    before = screen_state()
+    woke: Optional[bool] = None
+    if args.test:
+        woke = wake_display()
+    after = screen_state() if args.test else before
+    data = {
+        "caffeinate": Path(CAFFEINATE_BIN).exists(),
+        "enabled": bool(cfg["policy"].get("wake_screen", True)),
+        "before": before,
+        "woke": woke,
+        "after": after,
+    }
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False))
+    else:
+        print("caffeinate：%s" % ("可用" if data["caffeinate"] else "缺失"))
+        print("自动唤醒：%s" % ("开启" if data["enabled"] else "关闭"))
+        print("当前屏幕：%s" % screen_state_text(after))
+        if args.test:
+            print("唤醒结果：%s" % ("成功" if woke else "失败"))
+    return 0
+
+
+def _maaend_status(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    state = load_state(APP_SUPPORT / "state-maaend.json", datetime.now())
+    instance = state.get("instance") or ""
+    if not instance:
+        found = MaaEndProject(cfg).instance(
+            str((cfg.get("maaend") or {}).get("instance") or "")
+        )
+        instance = found.name if found else ""
+    access_ok, access_path, _ = check_maaend_access(cfg)
+    pid = None
+    app_path = str((cfg.get("maaend") or {}).get("app_path") or MAAEND_APP_PATH)
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/pgrep", "-f", app_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            text=True,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            pid = int(proc.stdout.split()[0])
+    except Exception:  # noqa: BLE001
+        pid = None
+    active = Run.from_dict(state["active"]) if state.get("active") else None
+    active_payload = active.to_dict() if active else None
+    if active is not None:
+        counts = active.counts()
+        active_payload = dict(active_payload or {})
+        active_payload["counts"] = counts
+    return {
+        "running": pid is not None,
+        "pid": pid,
+        "access_ok": access_ok,
+        "access_path": access_path,
+        "instance": instance,
+        "schedule": [
+            "%02d:%02d" % item for item in read_maaend_schedule(cfg)
+        ],
+        "active": active_payload,
+        "last_run": state.get("last_run"),
+    }
+
+
 def cmd_status(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    projects = cfg.get("projects") or ["maa"]
     state = load_state(STATE_PATH, datetime.now())
     pid = _pid_for_maa(cfg)
     schedule = read_schedule(cfg)
@@ -3051,6 +5407,7 @@ def cmd_status(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
                     "active": active.to_dict() if active else None,
                     "last_run": last,
                     "pending": len(pending),
+                    "maaend": _maaend_status(cfg),
                 },
                 ensure_ascii=False,
                 indent=2,
@@ -3058,56 +5415,126 @@ def cmd_status(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         )
         return 0
 
-    access_ok, access_path, _ = check_maa_access(cfg)
-    print("MAA 进程：%s" % ("运行中 (PID %s)" % pid if pid else "未运行"))
-    print("MAA 日志权限：%s" % ("OK" if access_ok else "DENIED (%s)" % access_path))
-    print("MAA 定时：%s" % ", ".join("%02d:%02d" % item for item in schedule))
-    auto_start = bool(cfg["policy"].get("auto_start_maa", False))
-    auto_quit = bool(cfg["policy"].get("auto_quit_maa", False))
-    print(
-        "自动启停 MAA：%s（提前 %s 分钟启动，结束后 %s 秒退出）"
-        % (
-            "开启" if auto_start and auto_quit else "关闭",
-            cfg["policy"].get("auto_start_lead_minutes", 5),
-            cfg["policy"].get("auto_quit_delay_seconds", 60),
+    lines: List[str] = []
+    if "maa" in projects:
+        access_ok, access_path, _ = check_maa_access(cfg)
+        lines.append("MAA 进程：%s" % ("运行中 (PID %s)" % pid if pid else "未运行"))
+        lines.append(
+            "MAA 日志权限：%s" % ("OK" if access_ok else "DENIED (%s)" % access_path)
         )
-    )
-    if active:
-        counts = active.counts()
-        print(
-            "当前运行：%s，已开始 %s，任务 %d/%d"
+        lines.append("MAA 定时：%s" % ", ".join("%02d:%02d" % item for item in schedule))
+        auto_start = bool(cfg["policy"].get("auto_start_maa", False))
+        auto_quit = bool(cfg["policy"].get("auto_quit_maa", False))
+        lines.append(
+            "自动启停 MAA：%s（提前 %s 分钟启动，结束后 %s 秒退出）"
             % (
-                active.slot_key,
-                fmt_duration((datetime.now() - (active.start_time or datetime.now())).total_seconds()),
-                counts["completed"],
-                counts["total"],
+                "开启" if auto_start and auto_quit else "关闭",
+                cfg["policy"].get("auto_start_lead_minutes", 5),
+                cfg["policy"].get("auto_quit_delay_seconds", 60),
             )
         )
-    else:
-        print("当前运行：空闲")
-    if last:
-        print(
-            "上次结果：%s %s，%d/%d 完成"
+        if active:
+            counts = active.counts()
+            lines.append(
+                "当前运行：%s，已开始 %s，任务 %d/%d"
+                % (
+                    active.slot_key,
+                    fmt_duration(
+                        (
+                            datetime.now() - (active.start_time or datetime.now())
+                        ).total_seconds()
+                    ),
+                    counts["completed"],
+                    counts["total"],
+                )
+            )
+        else:
+            lines.append("当前运行：空闲")
+        if last:
+            lines.append(
+                "上次结果：%s %s，%d/%d 完成"
+                % (
+                    last.get("date", ""),
+                    last.get("slot", ""),
+                    last.get("counts", {}).get("completed", 0),
+                    last.get("counts", {}).get("total", 0),
+                )
+            )
+            for item in last.get("failed_displays", []):
+                lines.append("  失败：%s" % item)
+        else:
+            lines.append("上次结果：暂无")
+        lines.append("待发送：%d" % len(pending))
+        lines.append("状态文件：%s" % STATE_PATH)
+
+    if "maaend" in projects:
+        summary = _maaend_status(cfg)
+        if lines:
+            lines.append("")
+        lines.append("终末地进程：%s" % ("运行中" if summary["running"] else "未运行"))
+        lines.append(
+            "终末地日志：%s"
             % (
-                last.get("date", ""),
-                last.get("slot", ""),
-                last.get("counts", {}).get("completed", 0),
-                last.get("counts", {}).get("total", 0),
+                "OK"
+                if summary["access_ok"]
+                else "DENIED (%s)" % summary["access_path"]
             )
         )
-        for item in last.get("failed_displays", []):
-            print("  失败：%s" % item)
-    else:
-        print("上次结果：暂无")
-    print("待发送：%d" % len(pending))
-    print("状态文件：%s" % STATE_PATH)
-    print("配置文件：%s" % args.config)
+        lines.append("终末地实例：%s" % (summary["instance"] or "未找到"))
+        lines.append(
+            "终末地定时：%s"
+            % (", ".join(summary["schedule"]) if summary["schedule"] else "未配置")
+        )
+        if summary["active"]:
+            counts = summary["active"].get("counts") or {}
+            lines.append(
+                "终末地当前运行：%s，任务 %s/%s"
+                % (
+                    summary["active"].get("slot_key", ""),
+                    counts.get("completed", 0),
+                    counts.get("total", 0),
+                )
+            )
+        else:
+            lines.append("终末地当前运行：空闲")
+        last_endfield = summary["last_run"]
+        if last_endfield:
+            lines.append(
+                "终末地上次结果：%s %s，%d/%d 完成"
+                % (
+                    last_endfield.get("date", ""),
+                    last_endfield.get("slot", ""),
+                    last_endfield.get("counts", {}).get("completed", 0),
+                    last_endfield.get("counts", {}).get("total", 0),
+                )
+            )
+        else:
+            lines.append("终末地上次结果：暂无")
+
+    lines.append("配置文件：%s" % args.config)
+    print("\n".join(lines))
     return 0
 
 
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
+
+
+def build_runtimes(
+    cfg: Dict[str, Any], config_path: Path, dry_run: bool = False
+) -> List[Watcher]:
+    names = cfg.get("projects") or ["maa"]
+    if isinstance(names, str):
+        names = [names]
+    runtimes: List[Watcher] = []
+    if "maa" in names:
+        runtimes.append(Watcher(cfg, config_path, dry_run))
+    if "maaend" in names:
+        runtimes.append(MaaEndWatcher(cfg, config_path, dry_run))
+    if not runtimes:
+        runtimes.append(Watcher(cfg, config_path, dry_run))
+    return runtimes
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -3141,6 +5568,9 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("--json", action="store_true")
 
     replay = sub.add_parser("replay", parents=[common], help="回放历史日志")
+    replay.add_argument(
+        "--project", choices=["maa", "maaend"], default="maa", help="回放哪个项目"
+    )
     replay.add_argument("--date", default=datetime.now().strftime("%Y-%m-%d"))
     replay.add_argument("--slot", default="07:02")
     replay.add_argument("--from", dest="from_time", default="")
@@ -3149,6 +5579,9 @@ def build_parser() -> argparse.ArgumentParser:
     replay.add_argument("--send", action="store_true")
 
     report = sub.add_parser("report", parents=[common], help="回放并（可选）重发某场结果")
+    report.add_argument(
+        "--project", choices=["maa", "maaend"], default="maa", help="回放哪个项目"
+    )
     report.add_argument("--date", default=datetime.now().strftime("%Y-%m-%d"))
     report.add_argument("--slot", default="07:02")
     report.add_argument("--from", dest="from_time", default="")
@@ -3174,7 +5607,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="写入后不重新启动 MAA",
     )
 
+    sync_end = sub.add_parser(
+        "sync-maaend-schedule",
+        parents=[common],
+        help="把定时写入 MaaEnd 的实例定时策略（需先退出 MaaEnd）",
+    )
+    sync_end.add_argument("--times", required=True, help='逗号分隔，例如 "07:05,19:05"')
+    sync_end.add_argument("--instance", default="", help="MXU 实例名；默认用配置里的实例")
+    sync_end.add_argument(
+        "--restart",
+        action="store_true",
+        help="如果 MaaEnd 正在运行，先退出、写入后再重新打开",
+    )
+
     sub.add_parser("test", parents=[common], help="发送一张测试卡片")
+
+    wake = sub.add_parser("wake", parents=[common], help="查看屏幕状态，可选唤醒")
+    wake.add_argument("--test", action="store_true", help="主动唤醒一次显示器")
+    wake.add_argument("--json", action="store_true")
 
     doctor = sub.add_parser("doctor", parents=[common], help="检查日志权限和配置")
     doctor.add_argument("--open", dest="open_settings", action="store_true", help="打开完全磁盘访问设置")
@@ -3183,9 +5633,27 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def cmd_schedule(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
-    slots = read_schedule(cfg)
+    projects = cfg.get("projects") or ["maa"]
+    slots = (
+        read_maaend_schedule(cfg)
+        if "maaend" in projects and "maa" not in projects
+        else read_schedule(cfg)
+    )
     print(json.dumps(["%02d:%02d" % item for item in slots], ensure_ascii=False))
     return 0
+
+
+def cmd_sync_maaend_schedule(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    values = [item.strip() for item in str(args.times).split(",") if item.strip()]
+    slots = parse_schedule_times(values)
+    if not slots:
+        print("定时格式不正确，应为 HH:MM,HH:MM", file=sys.stderr)
+        return 2
+    ok, message = sync_maaend_schedule(
+        cfg, slots, args.instance, restart=getattr(args, "restart", False)
+    )
+    print(message)
+    return 0 if ok else 1
 
 
 def cmd_sync_maa_schedule(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
@@ -3231,8 +5699,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     try:
         if args.command == "watch":
-            watcher = Watcher(cfg, config_path, dry_run=args.dry_run)
-            watcher.run_forever()
+            runtimes = build_runtimes(cfg, config_path, dry_run=args.dry_run)
+            if len(runtimes) == 1:
+                runtimes[0].run_forever()
+            else:
+                Runner(runtimes).run_forever()
             return 0
         if args.command == "status":
             return cmd_status(args, cfg)
@@ -3242,6 +5713,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             return cmd_schedule(args, cfg)
         if args.command == "sync-maa-schedule":
             return cmd_sync_maa_schedule(args, cfg)
+        if args.command == "sync-maaend-schedule":
+            return cmd_sync_maaend_schedule(args, cfg)
+        if args.command == "wake":
+            return cmd_wake(args, cfg)
         if args.command == "test":
             return cmd_test(args, cfg)
         if args.command == "doctor":

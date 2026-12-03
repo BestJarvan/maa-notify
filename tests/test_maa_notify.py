@@ -598,3 +598,152 @@ class TestRealLogs(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestScreenWake(unittest.TestCase):
+    def test_wake_window_lead_and_grace(self):
+        schedule = [(7, 2)]
+        self.assertIsNotNone(mn.wake_window_for(schedule, dt("2026-11-24 07:01:05"), 60, 30))
+        self.assertIsNone(mn.wake_window_for(schedule, dt("2026-11-24 07:00:55"), 60, 30))
+        self.assertIsNotNone(mn.wake_window_for(schedule, dt("2026-11-24 07:31:00"), 60, 30))
+        self.assertIsNone(mn.wake_window_for(schedule, dt("2026-11-24 07:32:01"), 60, 30))
+
+    def test_wake_window_cross_midnight(self):
+        # 前一天 23:59 的宽限期跨到第二天凌晨
+        self.assertIsNotNone(
+            mn.wake_window_for([(23, 59)], dt("2026-11-25 00:20:00"), 60, 30)
+        )
+        self.assertIsNone(
+            mn.wake_window_for([(23, 59)], dt("2026-11-25 00:30:10"), 60, 30)
+        )
+
+    def test_screen_state_text(self):
+        self.assertEqual(mn.screen_state_text({"locked": True}), "已锁定")
+        self.assertEqual(mn.screen_state_text({"display_asleep": True}), "显示器睡眠")
+        self.assertEqual(mn.screen_state_text({"display_asleep": False}), "已唤醒")
+        self.assertEqual(mn.screen_state_text({}), "未知")
+
+    def test_policy_defaults(self):
+        policy = mn.DEFAULT_CONFIG["policy"]
+        self.assertTrue(policy["wake_screen"])
+        self.assertEqual(policy["wake_lead_seconds"], 60)
+        self.assertTrue(policy["keep_awake"])
+        self.assertEqual(policy["keep_awake_max_minutes"], 240)
+
+    def test_locked_screen_reaches_report_and_card(self):
+        cfg = mn.deep_merge(mn.DEFAULT_CONFIG, {})
+        run = mn.Run.create("2026-11-24T07:02", dt("2026-11-24 07:02"), [])
+        run.screen_locked = True
+        report = mn.build_report(run, cfg)
+        self.assertTrue(report["screen_locked"])
+        self.assertIn("锁屏", mn.build_text_report(report))
+        payload = mn.build_feishu_payload(report, cfg)
+        self.assertIn("锁屏", json.dumps(payload, ensure_ascii=False))
+
+    def test_locked_screen_round_trip(self):
+        run = mn.Run.create("2026-11-24T07:02", dt("2026-11-24 07:02"), [])
+        run.screen_locked = True
+        restored = mn.Run.from_dict(run.to_dict())
+        self.assertTrue(restored.screen_locked)
+
+
+class TestKeepAwake(unittest.TestCase):
+    class FakeProc:
+        pid = 4321
+
+        def __init__(self):
+            self.rc = None
+            self.terminated = False
+
+        def poll(self):
+            return self.rc
+
+        def terminate(self):
+            self.terminated = True
+            self.rc = 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            self.rc = -9
+
+    def test_start_and_stop(self):
+        proc = self.FakeProc()
+        with mock.patch.object(mn, "CAFFEINATE_BIN", sys.executable):
+            with mock.patch.object(mn.subprocess, "Popen", return_value=proc) as popen:
+                keeper = mn.KeepAwake()
+                self.assertTrue(keeper.start())
+                self.assertTrue(keeper.active)
+                args = popen.call_args[0][0]
+                self.assertIn("-dims", args)
+                self.assertIn("-w", args)
+                keeper.stop()
+                self.assertFalse(keeper.active)
+                self.assertTrue(proc.terminated)
+
+    def test_start_missing_caffeinate(self):
+        with mock.patch.object(mn, "CAFFEINATE_BIN", "/nonexistent/caffeinate"):
+            keeper = mn.KeepAwake()
+            self.assertFalse(keeper.start())
+            self.assertFalse(keeper.active)
+
+
+class TestWatcherWake(unittest.TestCase):
+    class FakeKeeper:
+        def __init__(self):
+            self.active = False
+            self.starts = 0
+            self.stops = 0
+
+        def start(self):
+            self.starts += 1
+            self.active = True
+            return True
+
+        def stop(self):
+            self.stops += 1
+            self.active = False
+
+    def fake_watcher(self, **policy):
+        cfg = mn.deep_merge(mn.DEFAULT_CONFIG, {"policy": policy})
+        watcher = object.__new__(mn.Watcher)
+        watcher.cfg = cfg
+        watcher.schedule = [(7, 2)]
+        watcher.active = None
+        watcher.keeper = self.FakeKeeper()
+        watcher.awake_until = None
+        watcher.awake_capped_key = ""
+        now = dt("2026-11-24 07:01:10")
+        watcher.last_wake_attempt = now.timestamp()
+        return watcher
+
+    def test_starts_in_window_and_stops_after(self):
+        watcher = self.fake_watcher()
+        watcher._check_wake(dt("2026-11-24 07:01:10"))
+        self.assertEqual(watcher.keeper.starts, 1)
+        self.assertIsNotNone(watcher.awake_until)
+        watcher._check_wake(dt("2026-11-24 07:40:00"))
+        self.assertEqual(watcher.keeper.stops, 1)
+
+    def test_keeps_awake_during_manual_run(self):
+        watcher = self.fake_watcher()
+        watcher.active = SimpleNamespace(slot_key="manual")
+        watcher._check_wake(dt("2026-11-24 12:00:00"))
+        self.assertEqual(watcher.keeper.starts, 1)
+
+    def test_disabled_stops_keeper(self):
+        watcher = self.fake_watcher(wake_screen=False)
+        watcher.keeper.active = True
+        watcher._check_wake(dt("2026-11-24 07:01:10"))
+        self.assertEqual(watcher.keeper.stops, 1)
+
+    def test_cap_releases_and_does_not_restart(self):
+        watcher = self.fake_watcher()
+        watcher.keeper.active = True
+        watcher.awake_until = dt("2026-11-24 07:01:00")
+        watcher._check_wake(dt("2026-11-24 07:01:10"))
+        self.assertEqual(watcher.keeper.stops, 1)
+        self.assertEqual(watcher.awake_capped_key, "2026-11-24T07:02")
+        watcher._check_wake(dt("2026-11-24 07:01:20"))
+        self.assertEqual(watcher.keeper.starts, 0)

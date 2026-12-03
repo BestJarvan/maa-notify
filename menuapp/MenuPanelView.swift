@@ -17,11 +17,17 @@ enum MenuPanelStatus {
     }
 }
 
+struct MenuPanelProject {
+    let name: String
+    let last: String?
+    let schedule: String?
+}
+
 struct MenuPanelInfo {
     let headline: String
     let status: MenuPanelStatus
-    let last: String?
-    let schedule: String?
+    let scope: String
+    let projects: [MenuPanelProject]
     let error: String?
 }
 
@@ -40,7 +46,7 @@ struct MenuPanelView: View {
                     .fill(info.status.color)
                     .frame(width: 8, height: 8)
                     .shadow(color: info.status.color.opacity(0.8), radius: 4)
-                Text("MAA 监控 · \(info.headline)")
+                Text("\(info.scope) · \(info.headline)")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(Color.white)
             }
@@ -48,26 +54,19 @@ struct MenuPanelView: View {
             .padding(.top, 16)
             .padding(.bottom, 13)
 
-            if let last = info.last {
-                HStack(spacing: 0) {
-                    Text("上次：")
-                        .foregroundStyle(Color.white.opacity(0.55))
-                    Text(last)
-                        .foregroundStyle(Color.white.opacity(0.92))
+            ForEach(info.projects.indices, id: \.self) { index in
+                let project = info.projects[index]
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(project.name)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.5))
+                    if let last = project.last {
+                        infoRow("上次：", last)
+                    }
+                    if let schedule = project.schedule {
+                        infoRow("定时：", schedule)
+                    }
                 }
-                .font(.system(size: 13.5))
-                .padding(.horizontal, 18)
-                .padding(.vertical, 6)
-            }
-
-            if let schedule = info.schedule {
-                HStack(spacing: 0) {
-                    Text("定时：")
-                        .foregroundStyle(Color.white.opacity(0.55))
-                    Text(schedule)
-                        .foregroundStyle(Color.white.opacity(0.92))
-                }
-                .font(.system(size: 13.5))
                 .padding(.horizontal, 18)
                 .padding(.vertical, 6)
             }
@@ -107,6 +106,17 @@ struct MenuPanelView: View {
                 )
         )
         .shadow(color: Color.black.opacity(0.45), radius: 28, y: 14)
+    }
+
+    private func infoRow(_ label: String, _ value: String) -> some View {
+        HStack(spacing: 0) {
+            Text(label)
+                .foregroundStyle(Color.white.opacity(0.55))
+            Text(value)
+                .foregroundStyle(Color.white.opacity(0.92))
+                .lineLimit(1)
+        }
+        .font(.system(size: 13.5))
     }
 }
 
