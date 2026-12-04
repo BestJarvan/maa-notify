@@ -62,6 +62,7 @@
     "wake_screen": true,
     "wake_lead_seconds": 60,
     "keep_awake": true,
-    "keep_awake_max_minutes": 240
+    "keep_awake_max_minutes": 240,
+    "wake_prestart_seconds": 10
   }
 }
