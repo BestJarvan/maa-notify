@@ -249,12 +249,13 @@ MaaNotify 通过系统文件选择框获得 MAA Data 目录的访问权限，再
 
 ### 屏幕唤醒
 
-定时点前 60 秒会自动唤醒显示器，并在运行期间挂一个 `caffeinate` assertion，防止屏幕再次睡眠。这解决的是“人不在电脑前、屏幕黑了，MAA 或 MaaEnd 截图全失败”的问题。
+定时点前 60 秒会自动唤醒显示器，并在任务开始前 10 秒再唤醒一次；运行期间挂一个 `caffeinate` assertion，防止屏幕再次睡眠。这解决的是“人不在电脑前、屏幕黑了，MAA 或 MaaEnd 截图全失败”的问题。
 
 ```json
 "policy": {
   "wake_screen": true,
   "wake_lead_seconds": 60,
+  "wake_prestart_seconds": 10,
   "keep_awake": true,
   "keep_awake_max_minutes": 240
 }
@@ -410,7 +411,7 @@ open build/MaaNotify.app
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 ```
 
-当前 94 个测试，覆盖：
+当前 96 个测试，覆盖：
 
 - 同名刷理智任务映射；
 - 重试、失败、取消、超时；

@@ -372,6 +372,46 @@ class TestMaaEndWatcher(MaaEndWatcherFixture):
         self.assertEqual(report["tasks"][0]["reason"], "图像识别超时")
 
 
+class TestPrestartWake(MaaEndWatcherFixture):
+    def test_wakes_before_slot_once(self):
+        watcher = self.make_watcher()
+        watcher.dry_run = False
+        slot = (datetime.now() + timedelta(minutes=2)).replace(
+            second=0, microsecond=0
+        )
+        watcher.schedule = [(slot.hour, slot.minute)]
+        watcher.last_wake_attempt = datetime.now().timestamp()
+        calls = []
+        watcher.keeper.start = lambda: calls.append("keeper") or True
+        with mock.patch.object(
+            mn, "wake_display", side_effect=lambda: calls.append("wake") or True
+        ), mock.patch.object(
+            mn,
+            "screen_state",
+            return_value={"awake": True, "locked": False, "display_asleep": False},
+        ):
+            watcher._check_wake(slot - timedelta(seconds=5))
+            watcher._check_wake(slot - timedelta(seconds=4))
+        self.assertEqual(calls.count("wake"), 1)
+
+    def test_does_not_wake_too_early(self):
+        watcher = self.make_watcher()
+        watcher.dry_run = False
+        slot = (datetime.now() + timedelta(minutes=2)).replace(
+            second=0, microsecond=0
+        )
+        watcher.schedule = [(slot.hour, slot.minute)]
+        watcher.last_wake_attempt = datetime.now().timestamp()
+        watcher.keeper.start = lambda: True
+        with mock.patch.object(mn, "wake_display") as wake, mock.patch.object(
+            mn,
+            "screen_state",
+            return_value={"awake": True, "locked": False, "display_asleep": False},
+        ):
+            watcher._check_wake(slot - timedelta(seconds=30))
+        wake.assert_not_called()
+
+
 class TestCloseGameFallback(MaaEndWatcherFixture):
     def make_run(self, state="completed"):
         task = mn.ExpectedTask("CloseGamePlayCover", "关闭游戏", "关闭游戏")

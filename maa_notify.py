@@ -214,6 +214,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "auto_quit_delay_seconds": 60,
         "wake_screen": True,
         "wake_lead_seconds": 60,
+        "wake_prestart_seconds": 10,
         "keep_awake": True,
         "keep_awake_max_minutes": 240,
     },
@@ -3337,6 +3338,29 @@ class Watcher:
     def _keep_awake_max(self) -> int:
         return int(self.cfg["policy"].get("keep_awake_max_minutes", 240))
 
+    def _wake_before_slot(self, now: datetime) -> None:
+        """任务开始前几秒再唤醒一次，避免定时器恰好落在睡眠/锁屏之后。"""
+        prestart = int(self.cfg["policy"].get("wake_prestart_seconds", 10))
+        if prestart <= 0:
+            return
+        for hour, minute in self.schedule:
+            slot = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            delta = (slot - now).total_seconds()
+            if 0 <= delta <= prestart:
+                key = slot.strftime("%Y-%m-%dT%H:%M")
+                if key in self.prestart_woken:
+                    return
+                self.prestart_woken.add(key)
+                if len(self.prestart_woken) > 20:
+                    self.prestart_woken = set(sorted(self.prestart_woken)[-20:])
+                if wake_display():
+                    log.info("任务前 %d 秒再次唤醒屏幕（%s）", prestart, key)
+                else:
+                    log.warning("任务前再次唤醒屏幕失败（%s）", key)
+                if self._keep_awake_enabled():
+                    self.keeper.start()
+                return
+
     def _check_wake(self, now: datetime) -> None:
         """定时窗口内唤醒显示器，并在运行期间保持唤醒。"""
         if not self._wake_enabled():
@@ -3344,6 +3368,8 @@ class Watcher:
                 log.info("已关闭屏幕唤醒，释放防睡眠")
                 self.keeper.stop()
             return
+
+        self._wake_before_slot(now)
 
         window = wake_window_for(self.schedule, now, self._wake_lead(), self._grace())
         if window is not None:
@@ -3974,6 +4000,7 @@ class MaaEndWatcher(Watcher):
         self.last_wake_attempt = 0.0
         self.awake_until: Optional[datetime] = None
         self.awake_capped_key = ""
+        self.prestart_woken: set = set()
         self.pending_start: Optional[Dict[str, Any]] = None
         self._run_instance_name = ""
         self.buffered_core: List[MaaEndEvent] = []
