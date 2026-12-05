@@ -188,6 +188,22 @@ Webhook 默认固定显示 10 个圆点，点小眼睛或字段本身可以查�
 
 > **临时兜底**：MaaEnd 的“关闭游戏（PlayCover）”不会真正结束游戏进程。MaaNotify 在该任务报告完成后会再确认一次进程，仍在运行就强制结束，并在推送里注明。这是上游修复前的兜底，细节和删除清单见 [docs/maaend-upstream-workarounds.md](docs/maaend-upstream-workarounds.md)。
 
+### 自动安装 MaaEnd 新版
+
+MXU（MaaEnd 的 GUI）自己只会把新版 DMG 下载到 `~/Library/Application Support/MXU/cache/`，macOS 上无法原地替换签名包，需要手动拖进 `/Applications`。MaaNotify 可以接管这一步：
+
+```json
+"maaend": {
+  "auto_install_update": true,
+  "update_relaunch": true,
+  "update_check_seconds": 600
+}
+```
+
+- 监控循环发现缓存里有比已装版本新的 DMG，且当前没有正在跟踪的运行 → 挂载 DMG、备份旧包（`MaaEnd.app.bak`）、`ditto` 覆盖、重新启动；失败自动回滚；
+- 也可以手动：`python3 maa_notify.py maaend-update --check`，去掉 `--check` 就安装；
+- 只处理 MXU 已经下载好的包，不会替你联网查新版本；细节见 [docs/maaend-app-update.md](docs/maaend-app-update.md)。
+
 当前限制：
 
 - 每个项目只监控一个实例；

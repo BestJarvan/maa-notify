@@ -45,7 +45,11 @@
     "fallback_times": [],
     "include_closedown": true,
     "close_game_fallback": true,
-    "game_process_pattern": "~/Library/Containers/io.playcover.PlayCover/Applications/com.hypergryph.endfield.app"
+    "game_process_pattern": "~/Library/Containers/io.playcover.PlayCover/Applications/com.hypergryph.endfield.app",
+    "auto_install_update": false,
+    "update_relaunch": true,
+    "update_cache_dir": "~/Library/Application Support/MXU/cache",
+    "update_check_seconds": 600
   },
   "policy": {
     "grace_minutes": 30,

@@ -23,6 +23,7 @@ import logging.handlers
 import os
 import plistlib
 import re
+import shutil
 import signal
 import struct
 import subprocess
@@ -64,6 +65,10 @@ MXU_DATA_DIR = Path.home() / "Library" / "Application Support" / "MXU"
 MAAEND_PLAYCOVER_GAME = (
     Path.home()
     / "Library/Containers/io.playcover.PlayCover/Applications/com.hypergryph.endfield.app"
+)
+MAAEND_UPDATE_CACHE = MXU_DATA_DIR / "cache"
+MAAEND_UPDATE_DMG_RE = re.compile(
+    r"^MaaEnd-macos-(?:aarch64|arm64|universal)-v?(\d+(?:\.\d+)*)\.dmg$"
 )
 
 # ---------------------------------------------------------------------------
@@ -199,6 +204,10 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "schedule_times": [],
         "fallback_times": [],
         "include_closedown": True,
+        "auto_install_update": False,
+        "update_relaunch": True,
+        "update_cache_dir": str(MAAEND_UPDATE_CACHE),
+        "update_check_seconds": 600,
     },
     "policy": {
         "grace_minutes": 30,
@@ -506,6 +515,178 @@ def wake_display(timeout: int = 3) -> bool:
     if asleep is None:
         return True
     return not asleep
+
+
+# ---------------------------------------------------------------------------
+# MaaEnd 应用更新（macOS）
+#
+# MXU 只负责把新版 DMG 下载到 ~/Library/Application Support/MXU/cache；
+# macOS 上无法原地替换签名过的 .app，官方做法是让用户手动拖进 /Applications。
+# 这里补上“挂载 DMG → 备份旧包 → ditto 覆盖 → 重新启动”这一步。
+# ---------------------------------------------------------------------------
+
+
+def version_key(value: str) -> Tuple[int, ...]:
+    """把 "v3.4.0" / "3.4.0-beta" 变成可比较的数字元组。"""
+    return tuple(int(part) for part in re.findall(r"\d+", str(value or "")))
+
+
+def maaend_app_version(app_path: Path) -> str:
+    info = Path(app_path) / "Contents" / "Info.plist"
+    try:
+        data = plistlib.loads(info.read_bytes())
+    except Exception:  # noqa: BLE001
+        return ""
+    return str(data.get("CFBundleShortVersionString") or "").strip().lstrip("vV")
+
+
+def maaend_cached_updates(cache_dir: Path) -> List[Dict[str, Any]]:
+    """列出 MXU 缓存里已下载的 MaaEnd DMG（按版本从旧到新）。"""
+    items: List[Dict[str, Any]] = []
+    for path in Path(cache_dir).expanduser().glob("MaaEnd-macos-*.dmg"):
+        match = MAAEND_UPDATE_DMG_RE.match(path.name)
+        if not match:
+            continue
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        items.append({"path": path, "version": match.group(1), "mtime": mtime})
+    items.sort(key=lambda item: (version_key(item["version"]), item["mtime"]))
+    return items
+
+
+def find_pending_maaend_update(cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """返回缓存里比已安装版本新的 DMG（没有则 None）。"""
+    section = cfg.get("maaend") or {}
+    app = expand_path(section.get("app_path") or MAAEND_APP_PATH)
+    cache = expand_path(section.get("update_cache_dir") or MAAEND_UPDATE_CACHE)
+    installed = maaend_app_version(app)
+    for item in reversed(maaend_cached_updates(cache)):
+        if version_key(item["version"]) > version_key(installed):
+            pending = dict(item)
+            pending.update({"app": app, "installed": installed, "cache_dir": cache})
+            return pending
+    return None
+
+
+def _run_silent(cmd: List[str], timeout: int = 60) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def maaend_running() -> bool:
+    try:
+        return _run_silent(["/usr/bin/pgrep", "-x", "MaaEnd"], 5).returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def quit_maaend(wait_seconds: int = 15) -> bool:
+    """先礼后兵地退出 MaaEnd（不碰游戏进程）。"""
+    if not maaend_running():
+        return True
+    try:
+        _run_silent(
+            ["/usr/bin/osascript", "-e", 'tell application "MaaEnd" to quit'], 20
+        )
+    except Exception:  # noqa: BLE001
+        pass
+    deadline = time.time() + max(1, int(wait_seconds))
+    while time.time() < deadline:
+        if not maaend_running():
+            return True
+        time.sleep(0.5)
+    try:
+        _run_silent(["/usr/bin/pkill", "-x", "MaaEnd"], 5)
+    except Exception:  # noqa: BLE001
+        pass
+    time.sleep(1)
+    return not maaend_running()
+
+
+def install_maaend_update(
+    pending: Dict[str, Any],
+    relaunch: bool = True,
+    dry_run: bool = False,
+    quit_app: bool = True,
+) -> Dict[str, Any]:
+    """用已下载的 DMG 覆盖 /Applications/MaaEnd.app。失败自动回滚。"""
+    dmg = Path(pending["path"])
+    app = Path(pending["app"])
+    result: Dict[str, Any] = {
+        "installed": False,
+        "version": str(pending.get("version") or ""),
+        "installed_before": str(pending.get("installed") or ""),
+        "dmg": str(dmg),
+        "app": str(app),
+        "relaunched": False,
+        "error": "",
+    }
+    if dry_run:
+        result["error"] = "dry-run"
+        return result
+    if not dmg.is_file():
+        result["error"] = "找不到更新包：%s" % dmg
+        return result
+
+    mount = ""
+    backup = app.with_name(app.name + ".bak")
+    moved = False
+    try:
+        proc = _run_silent(
+            ["/usr/bin/hdiutil", "attach", "-nobrowse", "-readonly", "-noautoopen", str(dmg)],
+            180,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                "挂载失败：%s" % (proc.stderr.strip() or proc.stdout.strip())
+            )
+        mount = proc.stdout.rstrip().splitlines()[-1].split("\t")[-1].strip()
+        src = Path(mount) / "MaaEnd.app"
+        if not src.is_dir():
+            raise RuntimeError("DMG 内没有 MaaEnd.app")
+        if quit_app and not quit_maaend():
+            raise RuntimeError("MaaEnd 未能退出")
+        if app.exists():
+            if backup.exists():
+                shutil.rmtree(backup)
+            shutil.move(str(app), str(backup))
+            moved = True
+        proc = _run_silent(["/usr/bin/ditto", str(src), str(app)], 600)
+        if proc.returncode != 0:
+            raise RuntimeError(
+                "复制失败：%s" % (proc.stderr.strip() or proc.stdout.strip())
+            )
+        _run_silent(["/usr/bin/xattr", "-dr", "com.apple.quarantine", str(app)], 60)
+        result["installed"] = True
+        result["version"] = maaend_app_version(app)
+        if relaunch:
+            _run_silent(["/usr/bin/open", str(app)], 30)
+            result["relaunched"] = True
+    except Exception as exc:  # noqa: BLE001
+        result["error"] = str(exc)
+        if moved and backup.exists():
+            try:
+                # ditto 可能只复制了一半；回滚前先清掉残留，避免留下坏包。
+                if app.exists():
+                    shutil.rmtree(app)
+                shutil.move(str(backup), str(app))
+                result["error"] += "（已回滚）"
+            except Exception:  # noqa: BLE001
+                result["error"] += "（回滚失败）"
+    finally:
+        if mount:
+            try:
+                _run_silent(["/usr/bin/hdiutil", "detach", mount, "-quiet"], 60)
+            except Exception:  # noqa: BLE001
+                pass
+    return result
 
 
 def wake_window_for(
@@ -3365,6 +3546,8 @@ class Watcher:
             if self.keeper.active:
                 log.info("已关闭屏幕唤醒，释放防睡眠")
                 self.keeper.stop()
+            self.awake_until = None
+            self.awake_capped = False
             return
 
         self._wake_before_slot(now)
@@ -3379,6 +3562,7 @@ class Watcher:
 
         if not window_key:
             if self.keeper.active:
+                log.info("定时窗口结束且没有进行中的运行，释放防睡眠")
                 self.keeper.stop()
             self.awake_until = None
             self.awake_capped = False
@@ -3541,8 +3725,6 @@ class Watcher:
         heartbeat = self._heartbeat()
         if heartbeat and (run.last_activity is None or heartbeat > run.last_activity):
             run.last_activity = heartbeat
-            self.awake_until = None
-            self.awake_capped = False
 
         if run.end_pending_since:
             if (now - run.end_pending_since).total_seconds() >= 2:
@@ -3557,7 +3739,6 @@ class Watcher:
             if run.idle_suspect_since is None:
                 run.idle_suspect_since = now
                 log.warning("运行 %s 超过 %d 分钟没有日志", run.slot_key, self._idle_timeout())
-                log.info("定时窗口结束且没有进行中的运行，释放防睡眠")
             elif (now - run.idle_suspect_since).total_seconds() >= 60:
                 run.timed_out = True
                 run.end_time = run.last_activity or now
@@ -3995,6 +4176,7 @@ class MaaEndWatcher(Watcher):
         )
         self.pending_quit_slot = str(self.state.get("pending_quit_slot") or "")
         self.last_auto_check = 0.0
+        self.last_update_check = 0.0
         self.keeper = KeepAwake()
         self.last_wake_attempt = 0.0
         self.awake_until: Optional[datetime] = None
@@ -4162,9 +4344,45 @@ class MaaEndWatcher(Watcher):
 
     # -- 主循环 ------------------------------------------------------------
 
+    # -- 应用更新 ----------------------------------------------------------
+
+    def _update_enabled(self) -> bool:
+        return bool((self.cfg.get("maaend") or {}).get("auto_install_update"))
+
+    def _check_app_update(self, now: datetime) -> None:
+        """空闲时把 MXU 已下载的 MaaEnd 新版装掉（macOS 无法原地替换）。"""
+        if not self._update_enabled() or self.dry_run or self.active is not None:
+            return
+        section = self.cfg.get("maaend") or {}
+        interval = int(section.get("update_check_seconds", 600) or 600)
+        if now.timestamp() - self.last_update_check < max(60, interval):
+            return
+        self.last_update_check = now.timestamp()
+        pending = find_pending_maaend_update(self.cfg)
+        if pending is None:
+            return
+        log.info(
+            "发现 MaaEnd 更新包 %s（已装 %s → %s），开始自动安装",
+            pending["path"].name,
+            pending["installed"] or "未知",
+            pending["version"],
+        )
+        result = install_maaend_update(
+            pending, relaunch=bool(section.get("update_relaunch", True))
+        )
+        if result["installed"]:
+            log.info(
+                "MaaEnd 已更新到 %s%s",
+                result["version"],
+                "，并已重新启动" if result["relaunched"] else "",
+            )
+        else:
+            log.warning("MaaEnd 自动安装失败：%s", result["error"])
+
     def tick(self, now: datetime) -> None:
         self._refresh_schedule(now)
         self._check_wake(now)
+        self._check_app_update(now)
         self._check_auto_start(now)
         if not self.access_ok:
             if now.timestamp() - self.last_access_check >= 60:
@@ -5367,6 +5585,56 @@ def cmd_wake(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     return 0
 
 
+def cmd_maaend_update(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    section = cfg.get("maaend") or {}
+    app = expand_path(section.get("app_path") or MAAEND_APP_PATH)
+    cache = expand_path(section.get("update_cache_dir") or MAAEND_UPDATE_CACHE)
+    installed = maaend_app_version(app)
+    cached = maaend_cached_updates(cache)
+    pending = find_pending_maaend_update(cfg)
+    data: Dict[str, Any] = {
+        "app": str(app),
+        "installed": installed,
+        "cache_dir": str(cache),
+        "cached": [
+            {"path": str(item["path"]), "version": item["version"]} for item in cached
+        ],
+        "pending": (
+            {"path": str(pending["path"]), "version": pending["version"]}
+            if pending
+            else None
+        ),
+        "auto_install": bool(section.get("auto_install_update")),
+        "result": None,
+    }
+    if not args.check and pending is not None:
+        data["result"] = install_maaend_update(
+            pending,
+            relaunch=not args.no_relaunch,
+            dry_run=args.dry_run,
+        )
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return 0
+    print("已安装：%s" % (installed or "未知"))
+    print("缓存目录：%s（%d 个 DMG）" % (cache, len(cached)))
+    if pending is None:
+        print("没有待安装的新版本")
+        return 0
+    print("待安装：%s → %s" % (pending["path"].name, pending["version"]))
+    if args.check:
+        return 0
+    result = data["result"] or {}
+    if result.get("installed"):
+        print(
+            "安装成功：%s%s"
+            % (result["version"], "，已重新启动" if result.get("relaunched") else "")
+        )
+        return 0
+    print("安装失败：%s" % (result.get("error") or "未知错误"), file=sys.stderr)
+    return 1
+
+
 def _maaend_status(cfg: Dict[str, Any]) -> Dict[str, Any]:
     state = load_state(APP_SUPPORT / "state-maaend.json", datetime.now())
     instance = state.get("instance") or ""
@@ -5644,6 +5912,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("test", parents=[common], help="发送一张测试卡片")
 
+    maaend_update = sub.add_parser(
+        "maaend-update",
+        parents=[common],
+        help="安装 MXU 已下载的 MaaEnd 新版本（macOS 只能整包替换）",
+    )
+    maaend_update.add_argument("--check", action="store_true", help="只检查，不安装")
+    maaend_update.add_argument(
+        "--no-relaunch", action="store_true", help="安装后不重新启动 MaaEnd"
+    )
+    maaend_update.add_argument("--json", action="store_true")
+
     wake = sub.add_parser("wake", parents=[common], help="查看屏幕状态，可选唤醒")
     wake.add_argument("--test", action="store_true", help="主动唤醒一次显示器")
     wake.add_argument("--json", action="store_true")
@@ -5737,6 +6016,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return cmd_sync_maa_schedule(args, cfg)
         if args.command == "sync-maaend-schedule":
             return cmd_sync_maaend_schedule(args, cfg)
+        if args.command == "maaend-update":
+            return cmd_maaend_update(args, cfg)
         if args.command == "wake":
             return cmd_wake(args, cfg)
         if args.command == "test":
