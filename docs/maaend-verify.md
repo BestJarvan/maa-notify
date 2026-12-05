@@ -47,7 +47,7 @@ tail -f ~/Library/Application\ Support/MaaNotify/menuapp/watcher.log | grep -E "
 - MaaEnd 已运行 → 日志出现“MaaEnd 已在运行，不重复拉起”，不再启动第二个实例；
 - 跑完 → 如果开了“任务结束后自动退出”，MaaNotify 会退出 MaaEnd；报告推送里带“终末地 · 实例名”。
 
-### 3. 锁屏 / 黑屏
+### 3. 显示器睡眠 / 黑屏
 
 1. 把监控时间设到 2 分钟后；
 2. 手动让显示器睡眠（不要锁屏），观察是否自动亮屏并跑完；
@@ -60,10 +60,10 @@ python3 maa_notify.py --config ~/Library/Application\ Support/MaaNotify/app/conf
 预期：
 
 - 黑屏未锁 → 能唤醒并执行；
-- 锁屏 → 推送里出现“**屏幕**：检测到锁屏，可能无法操作游戏”；
+- 锁屏但不睡眠 → 正常运行，不会产生锁屏告警；
 - 运行结束 30 秒内 `pmset -g assertions | grep caffeinate` 应该为空。
 
-> 锁屏需要密码时，程序无法代输密码；只能提前告警。系统已经睡眠时 watcher 不会执行。
+> 锁屏是预期使用场景，不做告警；系统真正进入睡眠时 watcher 不会执行。
 
 ### 4. MXU 应用内定时（monitor 模式）
 

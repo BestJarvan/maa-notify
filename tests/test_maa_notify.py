@@ -630,22 +630,6 @@ class TestScreenWake(unittest.TestCase):
         self.assertTrue(policy["keep_awake"])
         self.assertEqual(policy["keep_awake_max_minutes"], 240)
 
-    def test_locked_screen_reaches_report_and_card(self):
-        cfg = mn.deep_merge(mn.DEFAULT_CONFIG, {})
-        run = mn.Run.create("2026-11-24T07:02", dt("2026-11-24 07:02"), [])
-        run.screen_locked = True
-        report = mn.build_report(run, cfg)
-        self.assertTrue(report["screen_locked"])
-        self.assertIn("锁屏", mn.build_text_report(report))
-        payload = mn.build_feishu_payload(report, cfg)
-        self.assertIn("锁屏", json.dumps(payload, ensure_ascii=False))
-
-    def test_locked_screen_round_trip(self):
-        run = mn.Run.create("2026-11-24T07:02", dt("2026-11-24 07:02"), [])
-        run.screen_locked = True
-        restored = mn.Run.from_dict(run.to_dict())
-        self.assertTrue(restored.screen_locked)
-
 
 class TestKeepAwake(unittest.TestCase):
     class FakeProc:
@@ -709,18 +693,21 @@ class TestWatcherWake(unittest.TestCase):
         cfg = mn.deep_merge(mn.DEFAULT_CONFIG, {"policy": policy})
         watcher = object.__new__(mn.Watcher)
         watcher.cfg = cfg
+        watcher.project = "maa"
+        watcher.dry_run = False
         watcher.schedule = [(7, 2)]
         watcher.active = None
         watcher.keeper = self.FakeKeeper()
         watcher.awake_until = None
-        watcher.awake_capped_key = ""
+        watcher.awake_capped = False
         now = dt("2026-11-24 07:01:10")
         watcher.last_wake_attempt = now.timestamp()
         return watcher
 
     def test_starts_in_window_and_stops_after(self):
         watcher = self.fake_watcher()
-        watcher._check_wake(dt("2026-11-24 07:01:10"))
+        with mock.patch.object(mn, "screen_state", return_value={"locked": False, "awake": True}):
+            watcher._check_wake(dt("2026-11-24 07:01:10"))
         self.assertEqual(watcher.keeper.starts, 1)
         self.assertIsNotNone(watcher.awake_until)
         watcher._check_wake(dt("2026-11-24 07:40:00"))
@@ -729,8 +716,38 @@ class TestWatcherWake(unittest.TestCase):
     def test_keeps_awake_during_manual_run(self):
         watcher = self.fake_watcher()
         watcher.active = SimpleNamespace(slot_key="manual")
-        watcher._check_wake(dt("2026-11-24 12:00:00"))
+        with mock.patch.object(mn, "screen_state", return_value={"locked": False, "awake": True}):
+            watcher._check_wake(dt("2026-11-24 12:00:00"))
         self.assertEqual(watcher.keeper.starts, 1)
+
+    def test_keeps_awake_past_grace_while_run_active(self):
+        watcher = self.fake_watcher()
+        with mock.patch.object(mn, "screen_state", return_value={"locked": False, "awake": True}):
+            watcher._check_wake(dt("2026-11-24 07:01:10"))
+        # 07:32 是 slot + grace，窗口结束；但运行仍在，不能释放。
+        watcher.active = SimpleNamespace(slot_key="2026-11-24T07:02")
+        with mock.patch.object(mn, "screen_state", return_value={"locked": False, "awake": True}):
+            watcher._check_wake(dt("2026-11-24 07:40:00"))
+        self.assertEqual(watcher.keeper.stops, 0)
+        self.assertTrue(watcher.keeper.active)
+
+    def test_long_run_keeps_awake_past_grace(self):
+        """复现 2026-12-05：15:05 的跑批到 16:06 才结束，15:35 不能释放保活。"""
+        watcher = self.fake_watcher()
+        watcher.schedule = [(15, 5)]
+        watcher.active = SimpleNamespace(slot_key="2026-12-05T15:05")
+        awake = {"locked": False, "awake": True}
+        with mock.patch.object(mn, "screen_state", return_value=awake):
+            watcher._check_wake(dt("2026-12-05 15:04:04"))
+            watcher.last_wake_attempt = 0
+            watcher._check_wake(dt("2026-12-05 15:35:00"))
+        self.assertGreaterEqual(watcher.keeper.starts, 1)
+        self.assertTrue(watcher.keeper.active)
+        self.assertEqual(watcher.keeper.stops, 0)
+        # 运行结束、窗口也早已结束时才释放。
+        watcher.active = None
+        watcher._check_wake(dt("2026-12-05 16:06:00"))
+        self.assertEqual(watcher.keeper.stops, 1)
 
     def test_disabled_stops_keeper(self):
         watcher = self.fake_watcher(wake_screen=False)
@@ -744,6 +761,6 @@ class TestWatcherWake(unittest.TestCase):
         watcher.awake_until = dt("2026-11-24 07:01:00")
         watcher._check_wake(dt("2026-11-24 07:01:10"))
         self.assertEqual(watcher.keeper.stops, 1)
-        self.assertEqual(watcher.awake_capped_key, "2026-11-24T07:02")
+        self.assertTrue(watcher.awake_capped)
         watcher._check_wake(dt("2026-11-24 07:01:20"))
         self.assertEqual(watcher.keeper.starts, 0)

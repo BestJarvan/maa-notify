@@ -9,7 +9,7 @@
 
 ## 0. 实施进度（滚动更新）
 
-- [x] 屏幕唤醒/防睡眠/锁屏检测 + `wake` 命令 + `doctor` 检查（对应 6.4）
+- [x] 屏幕唤醒/防睡眠 + `wake` 命令 + `doctor` 检查（锁屏不睡眠为预期场景，不做告警）
 - [x] 终末地配置、`interface.json`（JSONC）、locale、MXU 实例解析
 - [x] MXU 应用日志 + MaaFramework `Tasker.Task.*` 事件解析与单测
 - [x] 真实运行日志采样（P0），见 [maaend-log-notes.md](maaend-log-notes.md)
@@ -317,7 +317,7 @@ class ProjectBackend:
 | 唤醒显示器 | `caffeinate -u -t 2`（`IOPMAssertionDeclareUserActivity`） | 只关屏、未锁屏时可恢复到桌面 |
 | 运行期间防睡眠 | 常驻 `caffeinate -dims -w <watcher pid>` | 防止显示器睡眠、系统空闲睡眠；watcher 退出后自动释放 |
 | 屏幕状态检测 | `CGDisplayIsAsleep` + `CGSessionCopyCurrentDictionary`（ctypes） | 判断“显示器是否睡”“会话是否锁屏” |
-| 锁屏告警 | 运行开始时检测，带进报告与推送 | 锁屏无法用程序解锁，必须提前告知用户，而不是等任务全失败 |
+| 锁屏处理 | 不做告警 | 锁屏但不睡眠是本项目的预期场景，只保证显示器不睡，避免把正常用法误报成失败 |
 | 清理 | `finalize` / 收到退出信号 / 达到 `keep_awake_max_minutes` 上限时结束 | 不会让屏幕整夜亮着 |
 
 **触发时机**：
@@ -330,7 +330,7 @@ class ProjectBackend:
 
 **能力边界（必须写进文档）**：
 
-- 锁屏且要求密码时，程序**无法**输入密码解锁；只能把“锁屏”检测出来并提前告警，不能绕过；
+- 锁屏且要求密码时，程序**无法**输入密码解锁；但锁屏不睡眠是预期场景，不视为失败，也不推送锁屏告警；
 - 系统已经进入睡眠（不是显示器睡眠）时，watcher 不会被执行，任何软件都唤不醒；需要 `pmset schedule`（root）或关闭系统睡眠，本期不做；
 - 合盖、外接显示器断开、低电量策略属于系统行为，超出工具能力；
 - 建议用户的系统设置：关闭“显示器关闭后立即要求密码”，或把延迟设长一点，配合本工具的定时唤醒使用。
@@ -349,7 +349,7 @@ class ProjectBackend:
 **验收**：
 
 1. 手动让显示器睡眠（不锁屏），到点能自动亮屏并跑完；
-2. 锁屏状态下运行，报告/推送出现“屏幕已锁定，可能无法操作游戏”的告警，而不是只有“任务全失败”；
+2. 锁屏（不睡眠）状态下正常运行，报告里不再出现锁屏告警；
 3. 运行结束后 30 秒内 `pmset -g assertions` 里不再有 caffeinate 的 assertion；
 4. `python3 maa_notify.py wake` 能打印当前屏幕/锁屏状态，`--test` 能主动唤醒一次。
 
@@ -479,7 +479,7 @@ Swift 侧预计 +450～600 行，集中在 `SettingsView.swift`、`MaaNotifyMenu
 | **P0 采样与验证** | 完整跑一次“全套日常”，保存脱敏日志；验证 `--autostart -i` 在“未启动/已启动”两种状态下的行为；实测应用内定时在“窗口前台/最小化”时是否触发；确认 `maafw.log` 轮转、逐任务日志行、失败形态 | `docs/maaend-log-notes.md` + `tests/fixtures/maaend/*` | 同一份日志连续 3 次解析出相同任务序列与结果；定时行为有结论 | 1d |
 | **P1 运行时骨架** | `projects` 配置、`ProjectRuntime` 容器、state v2 + 迁移、`Run` 事件类型化、MAA 适配器迁移 | 多项目可同时跑空转 | 现有 39 个测试全绿；MAA 回放结果与改前一致；双项目状态互不覆盖 | 2d |
 | **P2 终末地解析** | MXU 配置/interface/locale 读取、运行与任务状态机、失败原因、实例过滤、回放 | `replay --project maaend ...` | 用真实日志回放，任务数/失败/未执行与人工核对一致 | 3d |
-| **P3 定时与启停** | 每项目 `start_mode`、`schedule_times`、拉起/退出、已在运行降级、双跑互斥、启动失败原因；**屏幕唤醒/防睡眠/锁屏告警** | `doctor` + `wake` 命令 | dry-run + 真实拉起各一次；黑屏可唤醒；锁屏有告警；结束后 assertion 释放 | 3d |
+| **P3 定时与启停** | 每项目 `start_mode`、`schedule_times`、拉起/退出、已在运行降级、双跑互斥、启动失败原因；**屏幕唤醒/防睡眠** | `doctor` + `wake` 命令 | dry-run + 真实拉起各一次；黑屏可唤醒；锁屏有告警；结束后 assertion 释放 | 3d |
 | **P4 推送与 CLI** | 标题/字段/Webhook 扩展、`status`/`doctor`/`test` 支持多项目 | 消息可读 | 飞书与通用 Webhook 各收到两条（两项目）正确报告 | 1d |
 | **P5 菜单 App** | 双项目开关、实例下拉、面板双行、状态迁移、图标 | 可切换、可并行 | 两项目同时运行时状态正确；关掉一个不影响另一个 | 3.5d |
 | **P6 文档/测试/发布** | README、config.example、测试补齐、版本 1.2.0、CI、DMG | 发布包 | 全新机器照 README 配置成功；CI 全绿 | 1.5d |
@@ -520,7 +520,7 @@ python3 maa_notify.py --config config.json replay \
 7. 故意漏跑 → 推送“未检测到运行”；
 8. 关闭推送开关 → 只写状态与历史；
 9. 显示器睡眠（未锁屏）→ 到点自动亮屏并跑完；
-10. 锁屏 → 报告出现“屏幕已锁定”告警；运行结束 assertion 已释放。
+10. 锁屏 → 正常运行，运行结束 assertion 已释放。
 
 ---
 
@@ -538,7 +538,7 @@ python3 maa_notify.py --config config.json replay \
 | 无失败截图、无理智 | 报告信息变少 | 字段置空隐藏；截图列 TODO |
 | 任务改名/entry 复用 | 标签错位 | 以 entry 为准、标签失败回退原文；共用 entry 按 task_id 顺序区分 |
 | 用户从 DMG 直接运行 MaaEnd | 日志写在只读/临时位置 | `doctor` 检测 app 路径并提示装到 `/Applications` |
-| 锁屏需要密码 | 程序无法解锁，任务仍会失败 | 运行前检测锁屏并推送告警；文档给出系统设置建议；不尝试绕过密码 |
+| 锁屏需要密码 | 程序无法解锁 | 锁屏不睡眠为预期场景，保持显示器唤醒即可；不推送锁屏告警 |
 | 系统已睡眠 | watcher 不执行，无法唤醒 | 文档说明；建议关闭系统睡眠或用 `pmset`（本期不做） |
 | 屏幕长亮打扰 | 耗电/烧屏 | `keep_awake_max_minutes` 上限 + 运行结束即释放 |
 
@@ -567,7 +567,7 @@ python3 maa_notify.py --config config.json replay \
 3. 终末地默认实例：`全套日常`；
 4. 定时默认 `monitor`（定时交给应用自己），可切 `launch`（MaaNotify 拉起）；
 5. 按推荐处理剩余细节：同分钟并行、共用一个 webhook、一个菜单栏图标、只读展示 MaaEnd 应用内定时；
-6. **新增：补上屏幕唤醒/防睡眠**，解决锁屏、显示器黑屏导致任务全失败的问题（见 6.4）。
+6. **新增：补上屏幕唤醒/防睡眠**，解决显示器睡眠/黑屏导致任务全失败的问题（见 6.4）。
 
 还需要你确认（不阻塞看计划，但会影响 P5 细节）：
 

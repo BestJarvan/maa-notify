@@ -2151,7 +2151,6 @@ class Run:
     sanity_start: str = ""
     sanity_end: str = ""
     last_event_ts: Optional[datetime] = None
-    screen_locked: bool = False
 
     @classmethod
     def create(
@@ -2443,7 +2442,6 @@ class Run:
             "sanity_start": self.sanity_start,
             "sanity_end": self.sanity_end,
             "last_event_ts": iso(self.last_event_ts),
-            "screen_locked": self.screen_locked,
         }
 
     @classmethod
@@ -2474,7 +2472,6 @@ class Run:
             sanity_start=data.get("sanity_start", ""),
             sanity_end=data.get("sanity_end", ""),
             last_event_ts=parse_iso(data.get("last_event_ts")),
-            screen_locked=bool(data.get("screen_locked", False)),
         )
 
 
@@ -2549,7 +2546,6 @@ def build_report(
         "start_failed_reason": run.start_failed_reason,
         "interrupted_reason": run.interrupted_reason,
         "timed_out": run.timed_out,
-        "screen_locked": run.screen_locked,
         "sanity": (
             "%s → %s" % (run.sanity_start, run.sanity_end)
             if run.sanity_start and run.sanity_end
@@ -2603,8 +2599,6 @@ def report_to_text(report: Dict[str, Any]) -> str:
         lines.append("原因：%s" % report["start_failed_reason"])
     if report.get("interrupted_reason"):
         lines.append("中断：%s" % report["interrupted_reason"])
-    if report.get("screen_locked"):
-        lines.append("屏幕：检测到锁屏，可能无法操作游戏")
     if report.get("close_game_fallback") == "closed":
         lines.append("收尾：MaaEnd 未真正关闭游戏，已兜底结束进程")
     elif report.get("close_game_fallback") == "failed":
@@ -2867,8 +2861,6 @@ def build_feishu_payload(report: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[st
                 lines.append("**中断**：%s" % report["interrupted_reason"])
             if report.get("timed_out"):
                 lines.append("**超时**：运行超过限制仍未结束")
-            if report.get("screen_locked"):
-                lines.append("**屏幕**：检测到锁屏，可能无法操作游戏")
             if report.get("close_game_fallback") == "closed":
                 lines.append("**收尾**：MaaEnd 未真正关闭游戏，已兜底结束进程")
             elif report.get("close_game_fallback") == "failed":
@@ -3141,7 +3133,7 @@ class Watcher:
         self.keeper = KeepAwake()
         self.last_wake_attempt = 0.0
         self.awake_until: Optional[datetime] = None
-        self.awake_capped_key = ""
+        self.awake_capped = False
         self._stop = False
 
     # -- 生命周期 ----------------------------------------------------------
@@ -3362,7 +3354,13 @@ class Watcher:
                 return
 
     def _check_wake(self, now: datetime) -> None:
-        """定时窗口内唤醒显示器，并在运行期间保持唤醒。"""
+        """定时窗口内唤醒显示器，并在运行期间持续保持唤醒。
+
+        旧实现把保活截止时间取成 ``min(定时窗口结束, 保活上限)``，窗口一结束
+        （默认 ``slot + grace_minutes``，比实际运行短）就会释放 caffeinate，
+        长任务的后半程直接黑屏。现在窗口只决定“是否开始保活”，只要还有
+        ``self.active`` 运行，就保活到运行结束或真正达到 ``keep_awake_max_minutes``。
+        """
         if not self._wake_enabled():
             if self.keeper.active:
                 log.info("已关闭屏幕唤醒，释放防睡眠")
@@ -3383,27 +3381,26 @@ class Watcher:
             if self.keeper.active:
                 self.keeper.stop()
             self.awake_until = None
-            self.awake_capped_key = ""
+            self.awake_capped = False
             return
 
-        if self.awake_capped_key == window_key and not self.keeper.active:
-            return
-        if self.keeper.active and self.awake_until and now >= self.awake_until:
-            log.warning("保持唤醒达到上限（%s 分钟），已释放", self._keep_awake_max())
-            self.awake_capped_key = window_key
-            self.keeper.stop()
-            return
+        # 保活上限从第一次进入窗口/运行时开始算，不随窗口→运行切换而重置。
+        if self.awake_until is None:
+            self.awake_until = now + timedelta(minutes=max(1, self._keep_awake_max()))
 
-        deadline = window[0] if window else now + timedelta(minutes=5)
-        if self.awake_until is None or deadline > self.awake_until:
-            cap = now + timedelta(minutes=max(1, self._keep_awake_max()))
-            self.awake_until = min(deadline, cap)
+        if now >= self.awake_until:
+            if not self.awake_capped:
+                log.warning(
+                    "保持唤醒达到上限（%s 分钟），已释放",
+                    self._keep_awake_max(),
+                )
+                self.awake_capped = True
+                self.keeper.stop()
+            return
 
         if now.timestamp() - self.last_wake_attempt >= 30:
             self.last_wake_attempt = now.timestamp()
             state = screen_state()
-            if state.get("locked"):
-                log.warning("屏幕已锁定：程序无法自动解锁，任务可能失败")
             if state.get("awake") is False:
                 if wake_display():
                     log.info("已唤醒显示器（%s）", window_key)
@@ -3497,7 +3494,6 @@ class Watcher:
                 self._optional_labels(),
                 late=late,
             )
-            self.active.screen_locked = bool(screen_state().get("locked"))
             self.state.setdefault("handled_slots", {})[slot_key] = "running"
             log.info("检测到运行开始：%s", slot_key)
 
@@ -3545,6 +3541,8 @@ class Watcher:
         heartbeat = self._heartbeat()
         if heartbeat and (run.last_activity is None or heartbeat > run.last_activity):
             run.last_activity = heartbeat
+            self.awake_until = None
+            self.awake_capped = False
 
         if run.end_pending_since:
             if (now - run.end_pending_since).total_seconds() >= 2:
@@ -3559,6 +3557,7 @@ class Watcher:
             if run.idle_suspect_since is None:
                 run.idle_suspect_since = now
                 log.warning("运行 %s 超过 %d 分钟没有日志", run.slot_key, self._idle_timeout())
+                log.info("定时窗口结束且没有进行中的运行，释放防睡眠")
             elif (now - run.idle_suspect_since).total_seconds() >= 60:
                 run.timed_out = True
                 run.end_time = run.last_activity or now
@@ -3999,7 +3998,7 @@ class MaaEndWatcher(Watcher):
         self.keeper = KeepAwake()
         self.last_wake_attempt = 0.0
         self.awake_until: Optional[datetime] = None
-        self.awake_capped_key = ""
+        self.awake_capped = False
         self.prestart_woken: set = set()
         self.pending_start: Optional[Dict[str, Any]] = None
         self._run_instance_name = ""
@@ -4144,7 +4143,6 @@ class MaaEndWatcher(Watcher):
             late=late,
         )
         run.start_time = start_ts
-        run.screen_locked = bool(screen_state().get("locked"))
         self.active = run
         for event in (
             parse_maaend_core_line(line)
@@ -4339,7 +4337,6 @@ class MaaEndWatcher(Watcher):
             late=late,
         )
         run.start_time = ts
-        run.screen_locked = bool(screen_state().get("locked"))
         self.active = run
         self.state.setdefault("handled_slots", {})[slot_key] = "running"
         log.info("检测到终末地运行开始：%s（%d 个任务）", slot_key, len(expected))
@@ -4369,7 +4366,6 @@ class MaaEndWatcher(Watcher):
         run.connection_failed = True
         run.start_failed_reason = reason
         run.end_pending_since = ts
-        run.screen_locked = bool(screen_state().get("locked"))
         self.active = run
         self.state.setdefault("handled_slots", {})[slot_key] = "running"
         log.warning("终末地启动失败：%s（%s）", slot_key, reason)
@@ -4862,7 +4858,6 @@ class MaaEndWatcher(Watcher):
                 "interrupted_reason": "",
                 "timed_out": False,
                 "sanity": "",
-                "screen_locked": False,
                 "failure_screenshot": "",
                 "log_path": str(self.tail.path),
                 "missed_body": reason,
