@@ -456,14 +456,12 @@ struct SettingsView: View {
     }
 }
 
-/// 弹出式时/分选择器：替代手输的 "HH:mm" 文本框，点按钮后在弹层里选小时和分钟。
+/// 时/分下拉选择器：替代原来的 "HH:mm" 文本框，避免手输非法时间。
 struct TimePickerField: View {
     @Binding var value: String
-    @State private var expanded = false
 
     private var hour: Int { component(at: 0, upperBound: 24) }
     private var minute: Int { component(at: 1, upperBound: 60) }
-    private var formatted: String { String(format: "%02d:%02d", hour, minute) }
 
     private func component(at index: Int, upperBound: Int) -> Int {
         let parts = value.split(separator: ":", omittingEmptySubsequences: false)
@@ -480,75 +478,32 @@ struct TimePickerField: View {
     }
 
     var body: some View {
-        Button {
-            if value != formatted { value = formatted }
-            expanded.toggle()
-        } label: {
-            HStack(spacing: 4) {
-                Text(formatted).font(.body.monospacedDigit())
-                Image(systemName: "chevron.down")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
-            .frame(width: 66)
-        }
-        .buttonStyle(.bordered)
-        .accessibilityLabel("选择时间")
-        .popover(isPresented: $expanded, arrowEdge: .bottom) {
-            TimePickerPopover(hour: hourBinding, minute: minuteBinding)
-        }
-    }
-}
-
-private struct TimePickerPopover: View {
-    @Binding var hour: Int
-    @Binding var minute: Int
-    @Environment(\.dismiss) private var dismiss
-
-    private let hourColumns = Array(repeating: GridItem(.fixed(28), spacing: 4), count: 8)
-    private let minuteColumns = Array(repeating: GridItem(.fixed(28), spacing: 4), count: 10)
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            sectionTitle("小时")
-            LazyVGrid(columns: hourColumns, spacing: 4) {
+        HStack(spacing: 2) {
+            Picker("", selection: hourBinding) {
                 ForEach(0..<24, id: \.self) { h in
-                    cell(String(format: "%02d", h), selected: h == hour) { hour = h }
+                    Text(String(format: "%02d", h)).tag(h)
                 }
             }
-            Divider()
-            sectionTitle("分钟")
-            LazyVGrid(columns: minuteColumns, spacing: 4) {
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .frame(width: 68)
+            .accessibilityLabel("小时")
+
+            Text(":")
+                .font(.body.monospacedDigit())
+                .foregroundStyle(.secondary)
+
+            Picker("", selection: minuteBinding) {
                 ForEach(0..<60, id: \.self) { m in
-                    cell(String(format: "%02d", m), selected: m == minute) { minute = m }
+                    Text(String(format: "%02d", m)).tag(m)
                 }
             }
-            Divider()
-            HStack {
-                Text(String(format: "%02d:%02d", hour, minute))
-                    .font(.headline.monospacedDigit())
-                Spacer()
-                Button("完成") { dismiss() }
-            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .frame(width: 68)
+            .accessibilityLabel("分钟")
         }
-        .padding(12)
-        .frame(width: 330)
-    }
-
-    private func sectionTitle(_ text: String) -> some View {
-        Text(text).font(.caption).foregroundStyle(.secondary)
-    }
-
-    private func cell(_ text: String, selected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(text)
-                .font(.caption.monospacedDigit())
-                .frame(width: 28, height: 22)
-                .background(selected ? Color.accentColor : Color.secondary.opacity(0.12))
-                .foregroundStyle(selected ? Color.white : Color.primary)
-                .clipShape(RoundedRectangle(cornerRadius: 4))
-        }
-        .buttonStyle(.plain)
+        .fixedSize()
     }
 }
 
