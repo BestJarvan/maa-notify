@@ -250,11 +250,11 @@ struct SettingsView: View {
             Text("监控定时").font(.subheadline).fontWeight(.medium)
             ForEach(Array(model.maaendScheduleTimes.enumerated()), id: \.offset) { index, _ in
                 HStack(spacing: 8) {
-                    TextField("HH:mm", text: Binding(
+                    TimePickerField(value: Binding(
                         get: {
                             model.maaendScheduleTimes.indices.contains(index)
                                 ? model.maaendScheduleTimes[index]
-                                : ""
+                                : "00:00"
                         },
                         set: { value in
                             if model.maaendScheduleTimes.indices.contains(index) {
@@ -262,8 +262,6 @@ struct SettingsView: View {
                             }
                         }
                     ))
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 90)
                     Button {
                         if model.maaendScheduleTimes.indices.contains(index) {
                             model.maaendScheduleTimes.remove(at: index)
@@ -337,16 +335,14 @@ struct SettingsView: View {
             Text("监控定时").font(.subheadline).fontWeight(.medium)
             ForEach(Array(model.scheduleTimes.enumerated()), id: \.offset) { index, _ in
                 HStack(spacing: 8) {
-                    TextField("HH:mm", text: Binding(
-                        get: { model.scheduleTimes.indices.contains(index) ? model.scheduleTimes[index] : "" },
+                    TimePickerField(value: Binding(
+                        get: { model.scheduleTimes.indices.contains(index) ? model.scheduleTimes[index] : "00:00" },
                         set: { value in
                             if model.scheduleTimes.indices.contains(index) {
                                 model.scheduleTimes[index] = value
                             }
                         }
                     ))
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 90)
                     Button {
                         if model.scheduleTimes.indices.contains(index) {
                             model.scheduleTimes.remove(at: index)
@@ -457,6 +453,57 @@ struct SettingsView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(nsColor: .controlBackgroundColor))
         .cornerRadius(10)
+    }
+}
+
+/// 时/分下拉选择器：替代原来的 "HH:mm" 文本框，避免手输非法时间。
+struct TimePickerField: View {
+    @Binding var value: String
+
+    private var hour: Int { component(at: 0, upperBound: 24) }
+    private var minute: Int { component(at: 1, upperBound: 60) }
+
+    private func component(at index: Int, upperBound: Int) -> Int {
+        let parts = value.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 2, let number = Int(parts[index]) else { return 0 }
+        return min(max(number, 0), upperBound - 1)
+    }
+
+    private var hourBinding: Binding<Int> {
+        Binding(get: { hour }, set: { value = String(format: "%02d:%02d", $0, minute) })
+    }
+
+    private var minuteBinding: Binding<Int> {
+        Binding(get: { minute }, set: { value = String(format: "%02d:%02d", hour, $0) })
+    }
+
+    var body: some View {
+        HStack(spacing: 2) {
+            Picker("", selection: hourBinding) {
+                ForEach(0..<24, id: \.self) { h in
+                    Text(String(format: "%02d", h)).tag(h)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .frame(width: 68)
+            .accessibilityLabel("小时")
+
+            Text(":")
+                .font(.body.monospacedDigit())
+                .foregroundStyle(.secondary)
+
+            Picker("", selection: minuteBinding) {
+                ForEach(0..<60, id: \.self) { m in
+                    Text(String(format: "%02d", m)).tag(m)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .frame(width: 68)
+            .accessibilityLabel("分钟")
+        }
+        .fixedSize()
     }
 }
 
