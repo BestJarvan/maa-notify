@@ -67,6 +67,7 @@ MaaNotify 补的是这一段：
 | 终末地 | 监控 MaaEnd（MXU）运行，可与 MAA 单开或同时监控 |
 | 消息机器人 | 飞书 / Lark、通用 Webhook、Bark、钉钉、企业微信 |
 | 更新提醒 | MAA 版本变化、发现新资源版本时各推送一次 |
+| MaaEnd 自动更新 | 发现 MXU 已下载的新版 DMG 时，空闲自动整包替换（可关闭） |
 | 消息可选 | 不填机器人也能监控，只是不发送通知 |
 | 自动启停 MAA | 任务前启动、结束后退出，可设置提前量和退出延迟 |
 | 屏幕唤醒 | 到点前唤醒显示器、运行期间保持唤醒，避免显示器睡眠/黑屏导致任务失败 |
@@ -142,7 +143,7 @@ Webhook 默认固定显示 10 个圆点，点小眼睛或字段本身可以查�
 
 ## 终末地（MaaEnd）
 
-除了 MAA，也可以监控终末地助手 **MaaEnd**（MaaFramework + MXU，v3.3.0 实测）。它和 MAA 可以单开，也可以同时监控。
+除了 MAA，也可以监控终末地助手 **MaaEnd**（MaaFramework + MXU，v3.4.0 实测）。它和 MAA 可以单开，也可以同时监控。
 
 `config.json`：
 
@@ -196,10 +197,12 @@ MXU（MaaEnd 的 GUI）自己只会把新版 DMG 下载到 `~/Library/Applicatio
 "maaend": {
   "auto_install_update": true,
   "update_relaunch": true,
+  "update_cache_dir": "~/Library/Application Support/MXU/cache",
   "update_check_seconds": 600
 }
 ```
 
+- `auto_install_update` 默认关闭，需要显式改成 `true`；
 - 监控循环发现缓存里有比已装版本新的 DMG，且当前没有正在跟踪的运行 → 挂载 DMG、备份旧包（`MaaEnd.app.bak`）、`ditto` 覆盖、重新启动；失败自动回滚；
 - 也可以手动：`python3 maa_notify.py maaend-update --check`，去掉 `--check` 就安装；
 - 只处理 MXU 已经下载好的包，不会替你联网查新版本；细节见 [docs/maaend-app-update.md](docs/maaend-app-update.md)。
@@ -266,8 +269,6 @@ MaaNotify 通过系统文件选择框获得 MAA Data 目录的访问权限，再
 ### 屏幕唤醒
 
 定时点前 60 秒会自动唤醒显示器，并在任务开始前 10 秒再唤醒一次；进入定时窗口后挂一个 `caffeinate` assertion，**一直保持到这次运行结束**（最长 `keep_awake_max_minutes`，默认 240 分钟），不会因为 `grace_minutes` 的窗口到期而在长任务中途释放。这解决的是“人不在电脑前、屏幕黑了，MAA 或 MaaEnd 截图全失败”的问题。
-
-锁屏但不睡眠是本项目的预期场景：程序只负责把显示器唤醒并保持不睡，不会尝试解锁，也不把锁屏本身当成失败。
 
 ```json
 "policy": {
@@ -380,10 +381,13 @@ maa-notify/
 ├── tests/
 │   ├── test_maa_notify.py
 │   ├── test_maaend.py            # 终末地配置 / 日志解析
+│   ├── test_maaend_update.py     # MaaEnd 自动更新
 │   └── test_maaend_watcher.py    # 终末地运行状态机 / 多项目
 ├── docs/
 │   ├── endfield-compat-plan.md   # 兼容方案与进度
+│   ├── maaend-app-update.md      # MaaEnd 自动更新说明
 │   ├── maaend-log-notes.md       # MaaEnd 日志采样笔记
+│   ├── maaend-upstream-workarounds.md  # 上游问题与临时兜底
 │   ├── maaend-verify.md          # 终末地验证清单
 │   └── images/readme-hero.webp
 ├── README.md
@@ -429,7 +433,7 @@ open build/MaaNotify.app
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 ```
 
-当前 96 个测试，覆盖：
+当前 103 个测试，覆盖：
 
 - 同名刷理智任务映射；
 - 重试、失败、取消、超时；
@@ -444,6 +448,7 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 - 多项目运行时与状态隔离；
 - PlayCover 关游戏兜底（仅在上游任务报告完成后触发）；
 - 定时同步到 MaaEnd（策略创建/更新、运行中退出重开、保留其他策略）；
+- MaaEnd 自动更新（版本比较、缓存扫描、dry-run 不落盘）；
 - 手动运行（`policy.notify_manual_runs`，支持任意实例，过滤 `MXU_` 内部任务）；
 - 真实日志回放（本机不存在时跳过）。
 
