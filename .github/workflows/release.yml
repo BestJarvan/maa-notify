@@ -161,8 +161,14 @@ jobs:
               "dist/appcast.xml"
             )
           fi
+          NOTES=()
+          if [ -f "docs/release-notes-$VERSION.md" ]; then
+            NOTES=(--notes-file "docs/release-notes-$VERSION.md")
+          else
+            NOTES=(--generate-notes)
+          fi
           gh release create "v$VERSION" \
             "${ASSETS[@]}" \
             --title "MaaNotify $VERSION" \
             --target "$GITHUB_SHA" \
-            --generate-notes
+            "${NOTES[@]}"

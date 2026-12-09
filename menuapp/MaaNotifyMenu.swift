@@ -1680,14 +1680,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showStatusMenu() {
         let menu = NSMenu()
-        let update = NSMenuItem(
-            title: "检查更新…",
-            action: #selector(checkForUpdatesAction),
-            keyEquivalent: ""
-        )
-        update.target = self
-        menu.addItem(update)
-        menu.addItem(.separator())
         let settings = NSMenuItem(
             title: "设置…",
             action: #selector(openSettingsAction),
@@ -1695,6 +1687,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         settings.target = self
         menu.addItem(settings)
+        let update = NSMenuItem(
+            title: "检查更新…",
+            action: #selector(checkForUpdatesAction),
+            keyEquivalent: ""
+        )
+        update.target = self
+        menu.addItem(update)
         let log = NSMenuItem(
             title: "打开日志",
             action: #selector(openLogAction),
