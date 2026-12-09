@@ -375,6 +375,10 @@ class TestMaaEndWatcher(MaaEndWatcherFixture):
 class TestCloseGame(MaaEndWatcherFixture):
     def test_native_terminate_uses_helper(self):
         watcher = self.make_watcher()
+        launcher = self.root / "PlayCoverLauncher"
+        launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        launcher.chmod(0o755)
+        watcher.cfg["maaend"]["playcover_launcher"] = str(launcher)
         with mock.patch.object(mn.subprocess, "run") as run:
             run.return_value = SimpleNamespace(
                 returncode=0, stdout="terminated: com.hypergryph.endfield", stderr=""
