@@ -27,3 +27,7 @@ mirror-state.json
 .idea/
 .vscode/
 .DS_Store
+
+# Sparkle 更新签名私钥（绝不提交）
+.sparkle-private-key
+*.sparkle-key

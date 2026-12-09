@@ -73,6 +73,7 @@ cat > "$PLIST" <<EOF
   <array>
     <string>$APP_DEST/Contents/MacOS/MaaNotify</string>
   </array>
+  <key>AbandonProcessGroup</key><true/>
   <key>RunAtLoad</key><$LOGIN_ITEM/>
 $KEEPALIVE
   <key>LimitLoadToSessionType</key><string>Aqua</string>

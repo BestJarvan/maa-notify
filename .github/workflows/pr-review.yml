@@ -39,7 +39,7 @@ jobs:
           echo "检查 Python 语法……"
           python3 -m py_compile maa_notify.py tests/test_maa_notify.py
           echo "检查 Shell 语法……"
-          for file in install.sh install_menuapp.sh uninstall.sh uninstall_menuapp.sh menuapp/build.sh menuapp/package.sh 安装.command; do
+          for file in install.sh install_menuapp.sh uninstall.sh uninstall_menuapp.sh menuapp/build.sh menuapp/package.sh scripts/make-appcast.sh 安装.command; do
             bash -n "$file"
           done
           echo "检查 plist……"
@@ -61,6 +61,9 @@ jobs:
           test -f "dist/MaaNotify-$VERSION.dmg"
           test -f "dist/MaaNotify-$VERSION.zip.sha256"
           test -f "dist/MaaNotify-$VERSION.dmg.sha256"
+          test -f "dist/MaaNotify-$VERSION-sparkle.zip"
+          test -f "dist/MaaNotify-$VERSION-sparkle.zip.sha256"
+          test -d "menuapp/build/MaaNotify.app/Contents/Frameworks/Sparkle.framework"
           hdiutil verify "dist/MaaNotify-$VERSION.dmg"
           echo "构建产物校验通过，版本：$VERSION"
 
@@ -72,6 +75,7 @@ jobs:
             dist/MaaNotify-*.zip
             dist/MaaNotify-*.dmg
             dist/MaaNotify-*.sha256
+            dist/MaaNotify-*-sparkle.zip
           if-no-files-found: error
 
   security:

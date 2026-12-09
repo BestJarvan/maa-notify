@@ -1,6 +1,7 @@
 import Cocoa
 import Darwin
 import Foundation
+import Sparkle
 import SwiftUI
 
 // MARK: - Paths
@@ -11,6 +12,16 @@ let kAppSupport: URL = {
     if let custom = ProcessInfo.processInfo.environment["MAA_NOTIFY_SUPPORT_DIR"],
        !custom.isEmpty {
         return URL(fileURLWithPath: custom, isDirectory: true)
+    }
+    // 自动化测试用：App 包内的 support-dir.txt 可以固定运行数据目录。
+    // 正式包没有这个文件，不影响用户。
+    if let marker = Bundle.main.url(forResource: "support-dir", withExtension: "txt"),
+       let value = try? String(contentsOf: marker, encoding: .utf8),
+       !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        return URL(
+            fileURLWithPath: value.trimmingCharacters(in: .whitespacesAndNewlines),
+            isDirectory: true
+        )
     }
     return kHome.appendingPathComponent(
         "Library/Application Support/MaaNotify",
@@ -95,6 +106,26 @@ func mxuInstanceInfo() -> (names: [String], defaultName: String) {
         ?? names.first
         ?? ""
     return (names, defaultName)
+}
+
+func mxuScheduleTimes(instanceName: String) -> [String] {
+    guard let data = try? Data(contentsOf: kMxuConfigURL),
+          let object = try? JSONSerialization.jsonObject(with: data),
+          let root = object as? [String: Any],
+          let instances = root["instances"] as? [[String: Any]]
+    else { return [] }
+    guard let instance = instances.first(where: { ($0["name"] as? String) == instanceName }),
+          let policies = instance["schedulePolicies"] as? [[String: Any]]
+    else { return [] }
+    let preferred = policies.filter { ($0["name"] as? String) == "MaaNotify" }
+    let pool = preferred.isEmpty ? policies : preferred
+    var times: [String] = []
+    for policy in pool where (policy["enabled"] as? Bool) ?? true {
+        for item in policy["times"] as? [String] ?? [] {
+            if !times.contains(item) { times.append(item) }
+        }
+    }
+    return times.sorted()
 }
 
 func loadPlist(_ url: URL) -> [String: Any]? {
@@ -380,6 +411,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var menuLocalMonitor: Any?
     private var menuGlobalMonitor: Any?
     private var statusDot: NSView?
+    private var updaterController: SPUStandardUpdaterController?
+    private let updaterDelegate = MaaUpdaterDelegate()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         ensureDirectory(kAppSupport)
@@ -387,11 +420,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ensureDirectory(kStateDir)
         ensureDirectory(kFeedDir)
 
+        // Sparkle 只会替换 .app；包内自带的 Python 脚本要在启动时同步到
+        // App Support，watcher 始终运行这里的最新版本。
+        syncBundledRuntime()
+
         NSApp.setActivationPolicy(.accessory)
         if let settings = loadJSON(kSettings), let name = settings["icon"] as? String {
             iconName = name
         }
         setupStatusItem()
+        updaterController = SPUStandardUpdaterController(
+            startingUpdater: true,
+            updaterDelegate: updaterDelegate,
+            userDriverDelegate: nil
+        )
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
             self.bootstrap()
         }
@@ -418,13 +460,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// 把 App 包内的 maa_notify.py 同步到 App Support（内容不一致才写）。
+    private func syncBundledRuntime() {
+        guard let bundled = Bundle.main.url(forResource: "maa_notify", withExtension: "py") else {
+            return
+        }
+        ensureDirectory(kRuntime.deletingLastPathComponent())
+        let fileManager = FileManager.default
+        if let newData = try? Data(contentsOf: bundled),
+           let oldData = try? Data(contentsOf: kRuntime),
+           newData == oldData {
+            return
+        }
+        do {
+            if fileManager.fileExists(atPath: kRuntime.path) {
+                try fileManager.removeItem(at: kRuntime)
+            }
+            try fileManager.copyItem(at: bundled, to: kRuntime)
+            try fileManager.setAttributes(
+                [.posixPermissions: 0o755],
+                ofItemAtPath: kRuntime.path
+            )
+            NSLog("已同步 App 内置的 Python 运行时")
+        } catch {
+            NSLog("同步内置 Python 运行时失败：%@", error.localizedDescription)
+        }
+    }
+
     private func setupStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
             button.toolTip = "MAA / 终末地状态监控"
             button.target = self
             button.action = #selector(toggleMenuPanel(_:))
-            button.sendAction(on: [.leftMouseUp])
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
         setupStatusDot()
         applyIcon()
@@ -659,6 +728,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             for key in [
                 "auto_start_maa",
                 "auto_quit_maa",
+                "auto_restart_maa_on_update",
+                "auto_restart_delay_seconds",
                 "auto_start_lead_minutes",
                 "auto_quit_delay_seconds",
             ] {
@@ -904,6 +975,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let maaendInstance = (maaend["instance"] as? String ?? "").isEmpty
             ? instanceInfo.defaultName
             : (maaend["instance"] as? String ?? "")
+        var instanceSchedules: [String: [String]] = [:]
+        if let rawSchedules = maaend["instance_schedules"] as? [String: Any] {
+            for (name, value) in rawSchedules {
+                if let times = value as? [String] {
+                    instanceSchedules[name] = times
+                }
+            }
+        }
+        var currentTimes = maaend["schedule_times"] as? [String] ?? []
+        if currentTimes.isEmpty {
+            currentTimes = mxuScheduleTimes(instanceName: maaendInstance)
+        }
+        if instanceSchedules[maaendInstance] == nil, !currentTimes.isEmpty {
+            instanceSchedules[maaendInstance] = currentTimes
+        }
 
         return SettingsModel(
             provider: provider,
@@ -912,6 +998,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             keyword: keyword,
             autoStart: policy["auto_start_maa"] as? Bool ?? false,
             autoQuit: policy["auto_quit_maa"] as? Bool ?? false,
+            autoRestartOnUpdate: policy["auto_restart_maa_on_update"] as? Bool ?? false,
+            restartDelay: (policy["auto_restart_delay_seconds"] as? NSNumber)?.intValue ?? 120,
             leadMinutes: (policy["auto_start_lead_minutes"] as? NSNumber)?.intValue ?? 5,
             quitDelay: (policy["auto_quit_delay_seconds"] as? NSNumber)?.intValue ?? 60,
             icon: settings["icon"] as? String ?? iconName,
@@ -921,7 +1009,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             maaendEnabled: projects.contains("maaend"),
             maaendInstance: maaendInstance,
             maaendStartMode: maaend["start_mode"] as? String ?? "launch",
-            maaendScheduleTimes: maaend["schedule_times"] as? [String] ?? [],
+            maaendScheduleTimes: currentTimes,
+            instanceSchedules: instanceSchedules,
             instances: instanceInfo.names,
             maaSchedule: readMaaScheduleText(),
             folderPath: folder,
@@ -942,6 +1031,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.keyword = fresh.keyword
         model.autoStart = fresh.autoStart
         model.autoQuit = fresh.autoQuit
+        model.autoRestartOnUpdate = fresh.autoRestartOnUpdate
+        model.restartDelay = fresh.restartDelay
         model.leadMinutes = fresh.leadMinutes
         model.quitDelay = fresh.quitDelay
         model.icon = fresh.icon
@@ -952,10 +1043,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.maaendInstance = fresh.maaendInstance
         model.maaendStartMode = fresh.maaendStartMode
         model.maaendScheduleTimes = fresh.maaendScheduleTimes
+        model.instanceSchedules = fresh.instanceSchedules
         model.instances = fresh.instances
         model.maaSchedule = fresh.maaSchedule
         model.folderPath = fresh.folderPath
         model.status = fresh.status
+    }
+
+    private func checkForUpdates() {
+        closeMenuPanel()
+        NSApp.activate(ignoringOtherApps: true)
+        updaterController?.checkForUpdates(nil)
     }
 
     func openSettings() {
@@ -968,7 +1066,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         if settingsWindow == nil {
             let actions = SettingsActions(
-                save: { [weak self] in self?.saveSettings() },
+                save: { [weak self] in self?.saveSettings() ?? false },
                 test: { [weak self] in self?.testWebhook() },
                 chooseFolder: { [weak self] in
                     guard let self else { return }
@@ -996,6 +1094,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 },
                 startMAA: { [weak self] in self?.startMAA() },
                 quitMAA: { [weak self] in self?.quitMAA() },
+                restartMAA: { [weak self] in self?.restartMAA() },
+                checkForUpdates: { [weak self] in self?.checkForUpdates() },
                 openAdvanced: {
                     NSWorkspace.shared.open(kBaseConfig)
                 },
@@ -1011,8 +1111,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    private func saveSettings() {
-        guard let model = settingsModel else { return }
+    @discardableResult
+    private func saveSettings() -> Bool {
+        guard let model = settingsModel else { return false }
         let webhook = model.webhook.trimmingCharacters(in: .whitespacesAndNewlines)
         let secret = model.secret.trimmingCharacters(in: .whitespacesAndNewlines)
         let keyword = model.keyword.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1049,6 +1150,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var policy = base["policy"] as? [String: Any] ?? [:]
         policy["auto_start_maa"] = model.autoStart
         policy["auto_quit_maa"] = model.autoQuit
+        policy["auto_restart_maa_on_update"] = model.autoRestartOnUpdate
+        policy["auto_restart_delay_seconds"] = max(0, model.restartDelay)
         policy["auto_start_lead_minutes"] = max(1, model.leadMinutes)
         policy["auto_quit_delay_seconds"] = max(0, model.quitDelay)
         base["policy"] = policy
@@ -1058,7 +1161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if model.maaendEnabled { projects.append("maaend") }
         guard !projects.isEmpty else {
             model.status = "请至少启用一个监控项目（MAA 或终末地）。"
-            return
+            return false
         }
         base["projects"] = projects
 
@@ -1066,6 +1169,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if maaend["app_path"] == nil { maaend["app_path"] = kMaaEndAppPath }
         maaend["instance"] = model.maaendInstance
         maaend["start_mode"] = model.maaendStartMode
+        var instanceSchedules = model.instanceSchedules
+        if !model.maaendInstance.isEmpty {
+            instanceSchedules[model.maaendInstance] = model.maaendScheduleTimes
+        }
+        var scheduleMap: [String: Any] = [:]
+        for (name, times) in instanceSchedules {
+            scheduleMap[name] = times
+        }
+        maaend["instance_schedules"] = scheduleMap
         let endTimes = model.maaendScheduleTimes
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
@@ -1094,14 +1206,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             : "已保存；未配置机器人，只监控并记录，不发送通知。"
         refreshSettingsModel()
         if projects.contains("maa") && sourceURL == nil {
-            model.status = "已保存；MAA 目录尚未授权，MAA 项目暂时无法监控。"
-        } else if projects.contains("maaend") && model.maaendScheduleTimes.isEmpty {
+            model.status = "已保存；MAA 目录尚未授权，请先选择目录。"
+            return false
+        }
+        if projects.contains("maaend") && model.maaendInstance.isEmpty {
+            model.status = "已保存；终末地还没有选择实例。"
+            return false
+        }
+        if projects.contains("maaend") && model.maaendScheduleTimes.isEmpty {
             model.status = status + " 终末地还没有设置监控定时。"
         } else if projects.contains("maaend") && model.maaendStartMode == "launch" {
             model.status = status + " 终末地定时需要点“同步到 MaaEnd”才会在应用内触发。"
         } else {
             model.status = status
         }
+        return true
     }
 
     private func testWebhook() {
@@ -1356,6 +1475,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// 退出并重新打开 MAA：MAA 用 Sparkle 更新，重启后才会应用已下载的新版本。
+    private func restartMAA() {
+        settingsModel?.status = "正在重启 MAA…"
+        let quit = Process()
+        quit.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        quit.arguments = ["-e", "tell application id \"com.hguandl.MeoAsstMac\" to quit"]
+        do {
+            try quit.run()
+            quit.waitUntilExit()
+        } catch {
+            settingsModel?.status = "退出 MAA 失败：\(error.localizedDescription)"
+        }
+        openMAAWhenQuit(deadline: Date().addingTimeInterval(15))
+    }
+
+    private func openMAAWhenQuit(deadline: Date) {
+        guard maaIsRunning(), Date() < deadline else {
+            openMAA()
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.openMAAWhenQuit(deadline: deadline)
+        }
+    }
+
+    private func openMAA() {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        process.arguments = ["-a", kMaaAppPath]
+        do {
+            try process.run()
+            settingsModel?.status = "已重启 MAA。"
+        } catch {
+            settingsModel?.status = "启动 MAA 失败：\(error.localizedDescription)"
+        }
+    }
+
+    private func maaIsRunning() -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
+        process.arguments = ["-f", kMaaAppPath]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus == 0
+        } catch {
+            return false
+        }
+    }
+
     private func readMaaScheduleList() -> [String] {
         let prefs = kFeedDir.appendingPathComponent("prefs.plist")
         if let data = try? Data(contentsOf: prefs),
@@ -1468,6 +1639,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             status: panelStatus,
             scope: scope,
             projects: rows,
+            maaEnabled: projects.contains("maa"),
             error: error.isEmpty ? nil : String(error.prefix(100))
         )
     }
@@ -1494,10 +1666,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func toggleMenuPanel(_ sender: Any?) {
+        if let event = NSApp.currentEvent, event.type == .rightMouseUp {
+            closeMenuPanel()
+            showStatusMenu()
+            return
+        }
         if menuPanel?.isVisible == true {
             closeMenuPanel()
         } else {
             openMenuPanel()
+        }
+    }
+
+    private func showStatusMenu() {
+        let menu = NSMenu()
+        let update = NSMenuItem(
+            title: "检查更新…",
+            action: #selector(checkForUpdatesAction),
+            keyEquivalent: ""
+        )
+        update.target = self
+        menu.addItem(update)
+        menu.addItem(.separator())
+        let settings = NSMenuItem(
+            title: "设置…",
+            action: #selector(openSettingsAction),
+            keyEquivalent: ","
+        )
+        settings.target = self
+        menu.addItem(settings)
+        let log = NSMenuItem(
+            title: "打开日志",
+            action: #selector(openLogAction),
+            keyEquivalent: ""
+        )
+        log.target = self
+        menu.addItem(log)
+        menu.addItem(.separator())
+        let quit = NSMenuItem(
+            title: "退出 MaaNotify",
+            action: #selector(quitAction),
+            keyEquivalent: "q"
+        )
+        quit.target = self
+        menu.addItem(quit)
+        if let button = statusItem.button {
+            menu.popUp(
+                positioning: nil,
+                at: NSPoint(x: 0, y: button.bounds.height + 4),
+                in: button
+            )
         }
     }
 
@@ -1514,6 +1732,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onOpenLog: { [weak self] in
                 self?.closeMenuPanel()
                 NSWorkspace.shared.open(kWatcherLog)
+            },
+            onRestartMAA: { [weak self] in
+                self?.closeMenuPanel()
+                self?.restartMAA()
+            },
+            onCheckUpdates: { [weak self] in
+                self?.checkForUpdates()
             },
             onQuit: { [weak self] in
                 self?.closeMenuPanel()
@@ -1763,9 +1988,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         openSettings()
     }
 
+    @objc private func checkForUpdatesAction() {
+        checkForUpdates()
+    }
+
     @objc private func quitAction() {
         quitting = true
         NSApp.terminate(nil)
+    }
+}
+
+/// 常驻菜单栏 App 不常退出；下载完成后立即安装并重启，和 MAA 的自动更新一致。
+final class MaaUpdaterDelegate: NSObject, SPUUpdaterDelegate {
+    func updater(
+        _ updater: SPUUpdater,
+        willInstallUpdateOnQuit item: SUAppcastItem,
+        immediateInstallationBlock: @escaping () -> Void
+    ) -> Bool {
+        DispatchQueue.main.async {
+            immediateInstallationBlock()
+        }
+        return true
     }
 }
 

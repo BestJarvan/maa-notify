@@ -24,6 +24,8 @@ final class SettingsModel: ObservableObject {
     @Published var keyword: String
     @Published var autoStart: Bool
     @Published var autoQuit: Bool
+    @Published var autoRestartOnUpdate: Bool
+    @Published var restartDelay: Int
     @Published var leadMinutes: Int
     @Published var quitDelay: Int
     @Published var icon: String
@@ -34,6 +36,7 @@ final class SettingsModel: ObservableObject {
     @Published var maaendInstance: String
     @Published var maaendStartMode: String
     @Published var maaendScheduleTimes: [String]
+    @Published var instanceSchedules: [String: [String]]
     @Published var instances: [String]
     @Published var maaSchedule: String
     @Published var folderPath: String
@@ -47,6 +50,8 @@ final class SettingsModel: ObservableObject {
         keyword: String,
         autoStart: Bool,
         autoQuit: Bool,
+        autoRestartOnUpdate: Bool,
+        restartDelay: Int,
         leadMinutes: Int,
         quitDelay: Int,
         icon: String,
@@ -57,6 +62,7 @@ final class SettingsModel: ObservableObject {
         maaendInstance: String,
         maaendStartMode: String,
         maaendScheduleTimes: [String],
+        instanceSchedules: [String: [String]],
         instances: [String],
         maaSchedule: String,
         folderPath: String,
@@ -68,6 +74,8 @@ final class SettingsModel: ObservableObject {
         self.keyword = keyword
         self.autoStart = autoStart
         self.autoQuit = autoQuit
+        self.autoRestartOnUpdate = autoRestartOnUpdate
+        self.restartDelay = restartDelay
         self.leadMinutes = leadMinutes
         self.quitDelay = quitDelay
         self.icon = icon
@@ -78,6 +86,7 @@ final class SettingsModel: ObservableObject {
         self.maaendInstance = maaendInstance
         self.maaendStartMode = maaendStartMode
         self.maaendScheduleTimes = maaendScheduleTimes
+        self.instanceSchedules = instanceSchedules
         self.instances = instances
         self.maaSchedule = maaSchedule
         self.folderPath = folderPath
@@ -93,10 +102,23 @@ final class SettingsModel: ObservableObject {
     var needsSetup: Bool {
         maaEnabled && folderPath.isEmpty
     }
+
+    func selectInstance(_ newName: String, fallback: [String]) {
+        guard newName != maaendInstance else { return }
+        if !maaendInstance.isEmpty {
+            instanceSchedules[maaendInstance] = maaendScheduleTimes
+        }
+        maaendInstance = newName
+        let stored = instanceSchedules[newName] ?? fallback
+        maaendScheduleTimes = stored
+        if instanceSchedules[newName] == nil, !stored.isEmpty {
+            instanceSchedules[newName] = stored
+        }
+    }
 }
 
 struct SettingsActions {
-    let save: () -> Void
+    let save: () -> Bool
     let test: () -> Void
     let chooseFolder: () -> Void
     let applyFolder: () -> Void
@@ -107,6 +129,8 @@ struct SettingsActions {
     let refreshSchedule: () -> Void
     let startMAA: () -> Void
     let quitMAA: () -> Void
+    let restartMAA: () -> Void
+    let checkForUpdates: () -> Void
     let openAdvanced: () -> Void
     let close: () -> Void
 }
@@ -114,34 +138,29 @@ struct SettingsActions {
 struct SettingsView: View {
     @ObservedObject var model: SettingsModel
     let actions: SettingsActions
+    @State private var tab: SettingsTab = .maa
+    @State private var showGeneral = false
+    @State private var didInitTab = false
+
+    private var hasEnabledProject: Bool {
+        model.maaEnabled || model.maaendEnabled
+    }
 
     var body: some View {
         VStack(spacing: 0) {
             header
             Divider()
+            tabBar
+            if !model.isWebhookConfigured {
+                webhookHint
+            }
+            Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    if model.needsSetup {
-                        onboarding
-                    } else if !model.isWebhookConfigured {
-                        optionalNotificationBanner
-                    }
-                    projectsCard
-                    feishuCard
-                    scheduleCard
-                    if model.maaEnabled {
-                        maaCard
-                    }
-                    maaEndCard
-                    appearanceCard
-                    HStack {
-                        Text(model.status)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                        Spacer()
-                        Button("高级配置（JSON）") { actions.openAdvanced() }
-                            .buttonStyle(.link)
+                    if tab == .maa {
+                        maaTab
+                    } else {
+                        maaEndTab
                     }
                 }
                 .padding(18)
@@ -149,8 +168,29 @@ struct SettingsView: View {
             Divider()
             footer
         }
-        .frame(width: 600, height: 820)
+        .frame(width: 620, height: 700)
+        .sheet(isPresented: $showGeneral) {
+            GeneralSettingsView(model: model, actions: actions)
+        }
+        .onAppear(perform: initTabIfNeeded)
+        .onChange(of: tab) { newValue in
+            var settings = loadJSON(kSettings) ?? [:]
+            settings["settings_tab"] = newValue.rawValue
+            writeJSON(settings, to: kSettings)
+        }
     }
+
+    /// 恢复上次停留的 Tab；没有记录时固定落在 MAA（不因只启用终末地而跳走）。
+    private func initTabIfNeeded() {
+        guard !didInitTab else { return }
+        didInitTab = true
+        if let saved = (loadJSON(kSettings) ?? [:])["settings_tab"] as? String,
+           let stored = SettingsTab(rawValue: saved) {
+            tab = stored
+        }
+    }
+
+    // MARK: - Header / tabs / footer
 
     private var header: some View {
         HStack(spacing: 12) {
@@ -159,78 +199,256 @@ struct SettingsView: View {
                 .foregroundStyle(.tint)
             VStack(alignment: .leading, spacing: 3) {
                 Text("MAA / 终末地状态监控").font(.title2.bold())
-                Text("配置保存在本机，Webhook 不会上传。")
+                Text("项目配置分开管理，公共设置点右上角“通用设置”。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            Button {
+                actions.checkForUpdates()
+            } label: {
+                Label("检查更新", systemImage: "arrow.triangle.2.circlepath")
+            }
+            .buttonStyle(.bordered)
+            Button {
+                showGeneral = true
+            } label: {
+                Label("通用设置", systemImage: "gearshape")
+            }
+            .buttonStyle(.bordered)
         }
         .padding(18)
     }
 
-    private var onboarding: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("开始监控").font(.headline)
-            if model.maaEnabled {
-                step(1, "选择 MAA 的 Data 目录", done: !model.folderPath.isEmpty)
-            } else {
-                step(1, "确认终末地实例", done: !model.maaendInstance.isEmpty)
-            }
-            step(2, "消息机器人（可选）", done: model.isWebhookConfigured)
-            step(3, "需要推送时再发送测试消息", done: false)
-            Text("不填机器人也能正常监控、记录历史和更新菜单，只是收不到推送。支持飞书 / 通用 Webhook / Bark / 钉钉 / 企业微信。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+    private var tabBar: some View {
+        HStack(spacing: 8) {
+            tabButton(.maa, title: "MAA", enabled: model.maaEnabled)
+            tabButton(.maaend, title: "终末地", enabled: model.maaendEnabled)
         }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.accentColor.opacity(0.08))
-        .cornerRadius(10)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
     }
 
-    private var optionalNotificationBanner: some View {
-        HStack(alignment: .top, spacing: 8) {
+    private func tabButton(
+        _ value: SettingsTab,
+        title: String,
+        enabled: Bool
+    ) -> some View {
+        let selected = tab == value
+        let needsAttention: Bool = {
+            switch value {
+            case .maa:
+                return model.maaEnabled && model.folderPath.isEmpty
+            case .maaend:
+                return model.maaendEnabled && model.maaendInstance.isEmpty
+            }
+        }()
+        return Button {
+            tab = value
+        } label: {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(
+                        needsAttention
+                            ? Color.orange
+                            : (enabled ? Color.green : Color.secondary.opacity(0.35))
+                    )
+                    .frame(width: 7, height: 7)
+                Text(title)
+                    .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                if !enabled {
+                    Text("未启用")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 38)
+            .contentShape(Rectangle())
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(selected ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.06))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .stroke(
+                        selected ? Color.accentColor.opacity(0.35) : Color.clear,
+                        lineWidth: 1
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity)
+        .help(selected ? "当前页：\(title)" : "切换到 \(title)")
+    }
+
+    private var webhookHint: some View {
+        HStack(spacing: 8) {
             Image(systemName: "bell.slash")
                 .foregroundStyle(.secondary)
-            VStack(alignment: .leading, spacing: 3) {
-                Text("未配置消息机器人")
-                    .font(.callout).fontWeight(.medium)
-                Text("监控、菜单状态和历史记录仍然可用；只跳过消息推送。需要时在下方填写 Webhook 即可。")
+            Text("未配置消息机器人：只监控和记录，不发送推送。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+            Button("去配置") { showGeneral = true }
+                .buttonStyle(.link)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 6)
+        .background(Color.secondary.opacity(0.06))
+    }
+
+    private var footer: some View {
+        HStack(spacing: 10) {
+            if !hasEnabledProject {
+                Text("请至少启用一个监控项目。")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            } else {
+                Text(model.status)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer()
+            Button("关闭") { actions.close() }
+                .keyboardShortcut(.cancelAction)
+            Button("保存并应用") {
+                if actions.save() { actions.close() }
+            }
+            .keyboardShortcut(.defaultAction)
+            .disabled(!hasEnabledProject)
+        }
+        .padding(14)
+    }
+
+    // MARK: - MAA tab
+
+    private var maaTab: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            projectToggleCard(
+                title: "MAA（明日方舟）",
+                isOn: $model.maaEnabled,
+                detail: "读取 MAA 日志，逐任务判断结果并推送。"
+            )
+            if model.maaEnabled {
+                if model.folderPath.isEmpty {
+                    setupBanner("还需要选择 MAA 的 Data 目录，才能开始监控。")
+                }
+                maaFolderCard
+                maaScheduleCard
+            } else {
+                disabledHint("启用 MAA 后，这里会显示目录、定时和启停配置。")
             }
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.secondary.opacity(0.08))
-        .cornerRadius(10)
     }
 
-    private func step(_ number: Int, _ text: String, done: Bool) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: done ? "checkmark.circle.fill" : "\(number).circle")
-                .foregroundStyle(done ? .green : .secondary)
-            Text(text).font(.callout)
-        }
-    }
-
-    private var projectsCard: some View {
-        card("监控项目") {
-            Toggle("MAA（明日方舟）", isOn: $model.maaEnabled)
-            Toggle("终末地（MaaEnd）", isOn: $model.maaendEnabled)
-            Text("可以只开一个，也可以同时监控。改动后点“保存并应用”会重启解析进程。")
+    private var maaFolderCard: some View {
+        SettingsCard("MAA 目录") {
+            TextField("MAA Data 目录", text: $model.folderPath)
+                .textFieldStyle(.roundedBorder)
                 .font(.caption)
+            HStack {
+                Button("选择…") { actions.chooseFolder() }
+                Button("应用目录") { actions.applyFolder() }
+                Button("打开目录") {
+                    let path = NSString(string: model.folderPath).expandingTildeInPath
+                    NSWorkspace.shared.open(URL(fileURLWithPath: path))
+                }
+                .disabled(model.folderPath.isEmpty)
+                Spacer()
+                Button("启动 MAA") { actions.startMAA() }
+                Button("退出 MAA") { actions.quitMAA() }
+                Button("重启 MAA") { actions.restartMAA() }
+                    .help("退出并重新打开 MAA；若已有下载好的更新，会在此期间安装")
+            }
+            Text("默认 \(kDefaultMaaDataPath)，可直接修改路径后点“应用目录”。第一次授权仍需在系统选择框里确认。")
+                .font(.caption2)
                 .foregroundStyle(.secondary)
         }
     }
 
-    private var maaEndCard: some View {
-        card("终末地（MaaEnd）") {
-            Text("日志直接读取 ~/Library/Application Support/MXU/debug，不需要完全磁盘访问权限。")
-                .font(.caption)
+    private var maaScheduleCard: some View {
+        SettingsCard("MAA 定时") {
+            ForEach(Array(model.scheduleTimes.enumerated()), id: \.offset) { index, _ in
+                HStack(spacing: 8) {
+                    TimePickerField(value: Binding(
+                        get: {
+                            model.scheduleTimes.indices.contains(index)
+                                ? model.scheduleTimes[index]
+                                : "00:00"
+                        },
+                        set: { value in
+                            if model.scheduleTimes.indices.contains(index) {
+                                model.scheduleTimes[index] = value
+                            }
+                        }
+                    ))
+                    Button {
+                        if model.scheduleTimes.indices.contains(index) {
+                            model.scheduleTimes.remove(at: index)
+                        }
+                    } label: {
+                        Image(systemName: "minus.circle")
+                    }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.red)
+                    Spacer()
+                }
+            }
+            HStack {
+                Button("添加时间") { model.scheduleTimes.append("12:00") }
+                Button("从 MAA 读取") { actions.readMAA() }
+                Spacer()
+                Button("写入 MAA 定时…") { actions.syncMAA() }
+                    .disabled(model.scheduleTimes.isEmpty)
+            }
+            HStack {
+                Text("MAA 当前定时")
+                Spacer()
+                Text(model.maaSchedule.isEmpty ? "未读取" : model.maaSchedule)
+                    .foregroundStyle(.secondary)
+                Button("刷新") { actions.refreshSchedule() }
+                    .buttonStyle(.link)
+            }
+            Text("自动启停、提前量在“通用设置”里统一配置。")
+                .font(.caption2)
                 .foregroundStyle(.secondary)
+        }
+    }
 
-            Picker("监控实例", selection: $model.maaendInstance) {
+    // MARK: - Endfield tab
+
+    private var maaEndTab: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            projectToggleCard(
+                title: "终末地（MaaEnd）",
+                isOn: $model.maaendEnabled,
+                detail: "读取 MXU 日志，逐任务判断结果并推送。"
+            )
+            if model.maaendEnabled {
+                if model.maaendInstance.isEmpty {
+                    setupBanner("还没有选择 MXU 实例，请选择一个实例后再保存。")
+                }
+                maaEndInstanceCard
+                maaEndScheduleCard
+                maaEndNotesCard
+            } else {
+                disabledHint("启用终末地后，这里会显示实例、定时和同步配置。")
+            }
+        }
+    }
+
+    private var maaEndInstanceCard: some View {
+        SettingsCard("实例与定时归属") {
+            Picker("监控实例", selection: Binding(
+                get: { model.maaendInstance },
+                set: { newName in
+                    model.selectInstance(
+                        newName,
+                        fallback: mxuScheduleTimes(instanceName: newName)
+                    )
+                }
+            )) {
                 if !model.instances.contains(model.maaendInstance) {
                     Text(model.maaendInstance.isEmpty ? "未找到实例" : model.maaendInstance)
                         .tag(model.maaendInstance)
@@ -242,12 +460,20 @@ struct SettingsView: View {
             .pickerStyle(.menu)
 
             Picker("定时归属", selection: $model.maaendStartMode) {
-                Text("到点前拉起（推荐，需同步定时）").tag("launch")
+                Text("到点前拉起（需同步定时）").tag("launch")
+                Text("到点直接触发（需解锁）").tag("direct")
                 Text("只监控（MaaEnd 常驻/自启）").tag("monitor")
             }
             .pickerStyle(.menu)
 
-            Text("监控定时").font(.subheadline).fontWeight(.medium)
+            Text("“到点前拉起”只负责提前打开 MaaEnd，任务仍由 MaaEnd 的定时策略触发；“到点直接触发”会在到点后由本工具带 --autostart 重启 MaaEnd，不依赖应用内定时器；锁屏时会跳过，避免任务跑一半失败。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var maaEndScheduleCard: some View {
+        SettingsCard("监控定时") {
             ForEach(Array(model.maaendScheduleTimes.enumerated()), id: \.offset) { index, _ in
                 HStack(spacing: 8) {
                     TimePickerField(value: Binding(
@@ -275,24 +501,141 @@ struct SettingsView: View {
                 }
             }
             HStack {
-                Button("添加时间") {
-                    model.maaendScheduleTimes.append("07:05")
-                }
+                Button("添加时间") { model.maaendScheduleTimes.append("07:05") }
                 Spacer()
-                Button("同步到 MaaEnd…") { actions.syncMaaEnd() }
-                    .disabled(model.maaendScheduleTimes.isEmpty)
                 Button("测试唤醒屏幕") { actions.testWake() }
             }
-            Text("“到点前拉起”只负责在定时前打开 MaaEnd，真正开始任务仍由 MaaEnd 的定时策略触发，所以设好时间后必须点一次“同步到 MaaEnd”。提前量沿用全局设置（当前提前 \(model.leadMinutes) 分钟）。MaaEnd 已在运行时不会重复拉起。")
+            Text("时间按实例分别保存；切换实例会自动带出对应时间。定时由 Notify 直接触发，不需要同步到 MaaEnd。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var maaEndNotesCard: some View {
+        SettingsCard("说明") {
+            Text("• 提前量、自动退出在“通用设置”里统一配置。")
+            Text("• 锁屏时应用内定时和直接触发都无法开始任务；请先解锁，或取消锁屏。")
+            Text("• Notify 默认会在定时前用 NSWorkspace 预启动 PlayCover 游戏，不需要把定时同步给 MaaEnd。")
+            Text("• MaaEnd 窗口不可见时，前端定时器可能被系统挂起；软件会在定时前尝试唤醒并激活窗口。")
+            Text("• 锁屏需要密码时无法自动解锁，任务可能不会执行。")
+            Text("• MaaEnd 的“关闭游戏”不真正结束进程时，会由本工具兜底关闭。")
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
+
+    // MARK: - small pieces
+
+    private func projectToggleCard(
+        title: String,
+        isOn: Binding<Bool>,
+        detail: String
+    ) -> some View {
+        SettingsCard("监控项目") {
+            Toggle(title, isOn: isOn)
+            Text(detail)
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
-        .disabled(!model.maaendEnabled)
-        .opacity(model.maaendEnabled ? 1 : 0.55)
     }
 
-    private var feishuCard: some View {
-        card("消息机器人") {
+    private func setupBanner(_ text: String) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.orange)
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.08))
+        .cornerRadius(10)
+    }
+
+    private func disabledHint(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.vertical, 8)
+    }
+}
+
+private enum SettingsTab: String {
+    case maa
+    case maaend
+}
+
+struct SettingsCard<Content: View>: View {
+    private let title: String
+    private let content: Content
+
+    init(_ title: String, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.content = content()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title).font(.headline)
+            content
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(nsColor: .controlBackgroundColor))
+        .cornerRadius(10)
+    }
+}
+
+struct GeneralSettingsView: View {
+    @ObservedObject var model: SettingsModel
+    let actions: SettingsActions
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("通用设置").font(.title3.bold())
+                Spacer()
+                Button("完成") { dismiss() }
+                    .keyboardShortcut(.defaultAction)
+            }
+            .padding(16)
+            Divider()
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    notifyCard
+                    autoControlCard
+                    updateRestartCard
+                    appUpdateCard
+                    appearanceCard
+                    advancedCard
+                }
+                .padding(18)
+            }
+            Divider()
+            HStack(spacing: 10) {
+                Text(model.status)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+                Spacer()
+                Button("保存并应用") {
+                    if actions.save() {
+                        dismiss()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            actions.close()
+                        }
+                    }
+                }
+            }
+            .padding(14)
+        }
+        .frame(width: 540, height: 640)
+    }
+
+    private var notifyCard: some View {
+        SettingsCard("消息机器人") {
             Text("机器人可选：不填写也能监控，只是不会发送通知。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -316,9 +659,6 @@ struct SettingsView: View {
             )
             TextField("自定义关键词（可选）", text: $model.keyword)
                 .textFieldStyle(.roundedBorder)
-            Text("Webhook 默认固定显示 10 个圆点，点眼睛或字段可查看/编辑完整内容。")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
             HStack {
                 Button(model.testing ? "发送中…" : "发送测试消息") { actions.test() }
                     .disabled(model.testing || !model.isWebhookConfigured)
@@ -330,93 +670,57 @@ struct SettingsView: View {
         }
     }
 
-    private var scheduleCard: some View {
-        card("MAA 定时与自动启停") {
-            Text("监控定时").font(.subheadline).fontWeight(.medium)
-            ForEach(Array(model.scheduleTimes.enumerated()), id: \.offset) { index, _ in
-                HStack(spacing: 8) {
-                    TimePickerField(value: Binding(
-                        get: { model.scheduleTimes.indices.contains(index) ? model.scheduleTimes[index] : "00:00" },
-                        set: { value in
-                            if model.scheduleTimes.indices.contains(index) {
-                                model.scheduleTimes[index] = value
-                            }
-                        }
-                    ))
-                    Button {
-                        if model.scheduleTimes.indices.contains(index) {
-                            model.scheduleTimes.remove(at: index)
-                        }
-                    } label: {
-                        Image(systemName: "minus.circle")
-                    }
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(.red)
-                    Spacer()
-                }
-            }
-            HStack {
-                Button("添加时间") {
-                    model.scheduleTimes.append("12:00")
-                }
-                Button("从 MAA 读取") { actions.readMAA() }
-                Spacer()
-                Button("写入 MAA 定时…") { actions.syncMAA() }
-                    .disabled(model.scheduleTimes.isEmpty)
-            }
-
-            HStack {
-                Text("MAA 当前定时")
-                Spacer()
-                Text(model.maaSchedule.isEmpty ? "未读取" : model.maaSchedule)
-                    .foregroundStyle(.secondary)
-                Button("刷新") { actions.refreshSchedule() }
-                    .buttonStyle(.link)
-            }
-
-            Toggle("定时前自动启动 MAA", isOn: $model.autoStart)
-            Toggle("任务结束后自动退出 MAA", isOn: $model.autoQuit)
+    private var autoControlCard: some View {
+        SettingsCard("自动启停（两个项目共用）") {
+            Toggle("到点前自动拉起", isOn: $model.autoStart)
+            Toggle("运行结束后自动退出", isOn: $model.autoQuit)
             Stepper(value: $model.leadMinutes, in: 1...30) {
-                Text("提前 \(model.leadMinutes) 分钟启动")
+                Text("提前 \(model.leadMinutes) 分钟拉起")
             }
             Stepper(value: $model.quitDelay, in: 0...600, step: 10) {
                 Text("报告发送后 \(model.quitDelay) 秒退出")
             }
-            Text("“监控定时”决定软件何时检测/启动 MAA；改动后如需 MAA 自己也在新时间执行，请点“写入 MAA 定时…”。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    private var maaCard: some View {
-        card("MAA 目录") {
-            TextField("MAA Data 目录", text: $model.folderPath)
-                .textFieldStyle(.roundedBorder)
-                .font(.caption)
-            HStack {
-                Button("选择…") { actions.chooseFolder() }
-                Button("应用目录") { actions.applyFolder() }
-                Button("打开目录") {
-                    let path = NSString(string: model.folderPath).expandingTildeInPath
-                    NSWorkspace.shared.open(URL(fileURLWithPath: path))
-                }
-                .disabled(model.folderPath.isEmpty)
-                Spacer()
-                Button("启动 MAA") { actions.startMAA() }
-                Button("退出 MAA") { actions.quitMAA() }
-            }
-            Text("默认 \(kDefaultMaaDataPath)，可直接修改路径后点“应用目录”。第一次授权仍需在系统选择框里确认。")
+            Text("对已启用的 MAA / 终末地都生效。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
     }
 
-    private var appearanceCard: some View {
-        card("启动与外观") {
-            Toggle("登录时自动启动 MaaNotify", isOn: $model.launchAtLogin)
-            Text("开启后，开机登录桌面时自动运行；关闭后仍可从“应用程序”手动打开。")
-                .font(.caption)
+    private var updateRestartCard: some View {
+        SettingsCard("MAA 更新重启") {
+            Toggle("MAA 有新版本时自动重启", isOn: $model.autoRestartOnUpdate)
+            Stepper(value: $model.restartDelay, in: 0...1800, step: 30) {
+                Text("检测到更新后等待 \(model.restartDelay) 秒重启")
+            }
+            .disabled(!model.autoRestartOnUpdate)
+            Text("只在 MAA 没有任务运行时执行；等待是为了让更新先下载完。已开启“运行结束后自动退出”时不需要这一项。")
+                .font(.caption2)
                 .foregroundStyle(.secondary)
+        }
+    }
+
+    private var appUpdateCard: some View {
+        SettingsCard("软件更新") {
+            HStack {
+                Text("MaaNotify \(appVersion)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("检查更新…") { actions.checkForUpdates() }
+            }
+            Text("默认每天自动检查；发现新版本会自动下载并安装，MaaNotify 会重启一次，监控状态和配置会保留。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var appVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "—"
+    }
+
+    private var appearanceCard: some View {
+        SettingsCard("启动与外观") {
+            Toggle("登录时自动启动 MaaNotify", isOn: $model.launchAtLogin)
             Divider()
             Picker("菜单栏图标", selection: $model.icon) {
                 ForEach(kIconOptions) { option in
@@ -427,32 +731,21 @@ struct SettingsView: View {
         }
     }
 
-    private var footer: some View {
-        HStack {
-            Text("修改后点“保存并应用”立即生效。")
-                .font(.caption)
+    private var advancedCard: some View {
+        SettingsCard("高级") {
+            HStack {
+                Button("打开高级配置（JSON）") { actions.openAdvanced() }
+                Spacer()
+                if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
+                    Text("版本 \(version)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            Text("配置和 Webhook 只保存在本机，权限为 600。")
+                .font(.caption2)
                 .foregroundStyle(.secondary)
-            Spacer()
-            Button("关闭") { actions.close() }
-                .keyboardShortcut(.cancelAction)
-            Button("保存并应用") { actions.save() }
-                .keyboardShortcut(.defaultAction)
         }
-        .padding(14)
-    }
-
-    private func card<Content: View>(
-        _ title: String,
-        @ViewBuilder content: () -> Content
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(title).font(.headline)
-            content()
-        }
-        .padding(14)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .cornerRadius(10)
     }
 }
 
@@ -560,8 +853,8 @@ final class SettingsWindowController: NSWindowController {
         let window = NSWindow(contentViewController: hosting)
         window.title = "MAA / 终末地状态监控设置"
         window.styleMask = [.titled, .closable, .miniaturizable]
-        window.setContentSize(NSSize(width: 600, height: 820))
-        window.minSize = NSSize(width: 560, height: 680)
+        window.setContentSize(NSSize(width: 620, height: 700))
+        window.minSize = NSSize(width: 580, height: 620)
         window.center()
         window.isReleasedWhenClosed = false
         super.init(window: window)

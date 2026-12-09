@@ -2,8 +2,9 @@
 # -*- coding: utf-8 -*-
 """MAA 运行状态监控。
 
-只读 MAA 的日志/任务配置/进程状态，不启动、不停止、不修改 MAA。
-判定完成后通过飞书自定义机器人 Webhook 推送卡片。
+默认只读 MAA 的日志/任务配置/进程状态；只有显式开启自动启停、
+自动重启或手动执行 restart-maa 时才会操作 MAA。判定完成后通过
+飞书自定义机器人 Webhook 推送卡片。
 
 兼容 Python 3.9+，只使用标准库。
 """
@@ -25,6 +26,7 @@ import plistlib
 import re
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -66,6 +68,8 @@ MAAEND_PLAYCOVER_GAME = (
     Path.home()
     / "Library/Containers/io.playcover.PlayCover/Applications/com.hypergryph.endfield.app"
 )
+MAA_NOTIFY_APP = Path.home() / "Applications" / "MaaNotify.app"
+PLAYCOVER_LAUNCHER = MAA_NOTIFY_APP / "Contents/MacOS/PlayCoverLauncher"
 MAAEND_UPDATE_CACHE = MXU_DATA_DIR / "cache"
 MAAEND_UPDATE_DMG_RE = re.compile(
     r"^MaaEnd-macos-(?:aarch64|arm64|universal)-v?(\d+(?:\.\d+)*)\.dmg$"
@@ -199,6 +203,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "instance": "",
         "log_dir": "",
         "start_mode": "launch",
+        "direct_trigger_delay_seconds": 65,
+        "prelaunch_game": True,
+        "game_prelaunch_seconds": 300,
+        "playcover_port": 1718,
+        "playcover_launcher": str(PLAYCOVER_LAUNCHER),
+        "game_bundle_id": "com.hypergryph.endfield",
         "close_game_fallback": True,
         "game_process_pattern": str(MAAEND_PLAYCOVER_GAME),
         "schedule_times": [],
@@ -219,6 +229,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "include_closedown": False,
         "auto_start_maa": False,
         "auto_quit_maa": False,
+        "auto_restart_maa_on_update": False,
+        "auto_restart_delay_seconds": 120,
         "auto_start_lead_minutes": 5,
         "auto_quit_delay_seconds": 60,
         "wake_screen": True,
@@ -1146,6 +1158,127 @@ def maa_process_running(cfg: Dict[str, Any]) -> Optional[bool]:
         return None
 
 
+def maa_app_bundle_version(cfg: Dict[str, Any]) -> str:
+    """读取 /Applications/MAA.app 的版本（更新落盘后可能与运行中的进程不同）。"""
+    app_path = expand_path(cfg["maa"].get("app_path") or MAA_APP_PATH)
+    try:
+        data = plistlib.loads((app_path / "Contents" / "Info.plist").read_bytes())
+    except Exception:  # noqa: BLE001
+        return ""
+    return _normalize_app_version(str(data.get("CFBundleShortVersionString") or ""))
+
+
+def quit_maa_app(cfg: Dict[str, Any], wait_seconds: int = 15) -> Tuple[bool, str]:
+    """先礼后兵地退出 MAA：AppleScript → 等待 → SIGTERM。
+
+    返回 ``(ok, message)``。MAA 本来就没运行也算成功。
+    """
+    running = maa_process_running(cfg)
+    if running is False:
+        return True, "MAA 未在运行"
+    app_path = str(cfg["maa"].get("app_path") or MAA_APP_PATH)
+    script = 'tell application id "com.hguandl.MeoAsstMac" to quit'
+    error = ""
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/osascript", "-e", script],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=20,
+            text=True,
+        )
+        if proc.returncode != 0:
+            error = (proc.stderr or "").strip()[:200]
+    except Exception as exc:  # noqa: BLE001
+        error = str(exc)
+
+    if not error:
+        deadline = time.time() + max(1, int(wait_seconds))
+        while time.time() < deadline:
+            if maa_process_running(cfg) is False:
+                return True, "已退出 MAA"
+            time.sleep(0.5)
+        error = "AppleScript 已发送，但 %d 秒内未退出" % max(1, int(wait_seconds))
+
+    # 兜底：SIGTERM。只在 AppleScript 失败或超时后使用。
+    try:
+        subprocess.run(
+            ["/usr/bin/pkill", "-TERM", "-f", app_path],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except Exception as exc:  # noqa: BLE001
+        error = "%s；SIGTERM 也失败：%s" % (error, exc)
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        if maa_process_running(cfg) is False:
+            return True, "已发送 SIGTERM 并退出 MAA"
+        time.sleep(0.5)
+    return False, "MAA 未能退出：%s" % (error or "超时")
+
+
+def open_maa_app(cfg: Dict[str, Any]) -> bool:
+    app_path = str(cfg["maa"].get("app_path") or MAA_APP_PATH)
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/open", "-a", app_path],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=15,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("启动 MAA 异常：%s", exc)
+        return False
+    if proc.returncode == 0:
+        log.info("已请求启动 MAA：%s", app_path)
+        return True
+    log.warning("启动 MAA 失败，open 返回 %s", proc.returncode)
+    return False
+
+
+def restart_maa(
+    cfg: Dict[str, Any], dry_run: bool = False, wait_seconds: int = 15
+) -> Dict[str, Any]:
+    """重启 MAA，让 Sparkle 已下载/待安装的更新生效。
+
+    只操作 MAA 本身，不碰游戏进程；调用方需要自行保证当前没有任务在跑。
+    """
+    app_path = str(cfg["maa"].get("app_path") or MAA_APP_PATH)
+    running = maa_process_running(cfg)
+    result: Dict[str, Any] = {
+        "ok": False,
+        "app": app_path,
+        "was_running": running is True,
+        "launched": False,
+        "version_before": read_maa_version(cfg),
+        "bundle_version": maa_app_bundle_version(cfg),
+        "error": "",
+    }
+    if dry_run:
+        result.update(ok=True, error="dry-run")
+        return result
+
+    if running is True:
+        ok, message = quit_maa_app(cfg, wait_seconds=wait_seconds)
+        if not ok:
+            result["error"] = message
+            return result
+
+    if not open_maa_app(cfg):
+        result["error"] = "无法重新启动 MAA"
+        return result
+    result["launched"] = True
+
+    deadline = time.time() + 10
+    while time.time() < deadline:
+        if maa_process_running(cfg) is True:
+            break
+        time.sleep(0.3)
+    result["ok"] = True
+    return result
+
+
 def current_maa_schedule(cfg: Dict[str, Any]) -> Any:
     domain = cfg["maa"]["schedule_domain"]
     key = cfg["maa"]["schedule_key"]
@@ -1416,6 +1549,79 @@ class MaaEndInstance:
     policies: List[Dict[str, Any]] = field(default_factory=list)
 
 
+def terminate_playcover_game(cfg: Dict[str, Any]) -> bool:
+    """用 NSRunningApplication.terminate 真正结束 PlayCover 游戏（MAA 同款语义）。"""
+    section = cfg.get("maaend") or {}
+    launcher = expand_path(section.get("playcover_launcher") or PLAYCOVER_LAUNCHER)
+    bundle = str(section.get("game_bundle_id") or "com.hypergryph.endfield")
+    if not launcher.exists():
+        log.debug("PlayCover 启动器不存在，跳过原生关闭：%s", launcher)
+        return False
+    try:
+        proc = subprocess.run(
+            [str(launcher), "--terminate", bundle],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("原生关闭 PlayCover 异常：%s", exc)
+        return False
+    output = (proc.stdout or proc.stderr or "").strip()
+    if output:
+        log.info("PlayCover 关闭器：%s", output)
+    return proc.returncode == 0
+
+
+def playcover_port_open(port: int = 1718, host: str = "127.0.0.1") -> bool:
+    try:
+        with socket.create_connection((host, int(port)), timeout=0.8):
+            return True
+    except OSError:
+        return False
+
+
+def launch_playcover_game(
+    cfg: Dict[str, Any], wait_seconds: float = 30.0
+) -> bool:
+    """用 NSWorkspace 启动 PlayCover 游戏（与 MAA Mac GUI 相同的能力）。"""
+    section = cfg.get("maaend") or {}
+    game = expand_path(section.get("game_app_path") or MAAEND_PLAYCOVER_GAME)
+    launcher = expand_path(section.get("playcover_launcher") or PLAYCOVER_LAUNCHER)
+    port = int(section.get("playcover_port") or 1718)
+    if playcover_port_open(port):
+        log.info("PlayCover 游戏已经在运行（端口 %s）", port)
+        return True
+    if not launcher.exists():
+        log.warning("PlayCover 启动器不存在：%s", launcher)
+        return False
+    log.info("启动 PlayCover 游戏：%s", game)
+    try:
+        proc = subprocess.run(
+            [str(launcher), str(game)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log.warning("PlayCover 启动器异常：%s", exc)
+        return False
+    output = (proc.stdout or proc.stderr or "").strip()
+    if output:
+        log.info("PlayCover 启动器：%s", output)
+    if proc.returncode != 0:
+        log.warning("PlayCover 启动器返回 %s", proc.returncode)
+        return False
+    deadline = time.time() + max(1.0, wait_seconds)
+    while time.time() < deadline:
+        if playcover_port_open(port):
+            log.info("PlayCover 游戏已就绪（端口 %s）", port)
+            return True
+        time.sleep(1.0)
+    log.warning("PlayCover 游戏启动后端口 %s 仍不可用", port)
+    return False
+
+
 class MaaEndProject:
     """只读解析 MaaEnd 的 interface.json 与 MXU 实例配置。"""
 
@@ -1644,6 +1850,14 @@ def parse_maaend_app_line(line: str) -> Optional[MaaEndEvent]:
             ts=ts,
             kind="task_spec",
             data={"index": int(found.group(1)), "entry": found.group(2)},
+        )
+
+    found = re.search(r"执行预任务[:：]\s*(.+)$", message)
+    if found:
+        return MaaEndEvent(
+            ts=ts,
+            kind="pretask_started",
+            data={"source": found.group(1).strip()},
         )
 
     found = re.search(r"实例\s+(.+?):\s*开始执行任务,\s*数量:\s*(\d+)", message)
@@ -1987,6 +2201,9 @@ class UpdateEvent:
     ts: datetime
     source: str
     project: str = "maa"
+    # 只在 gui.log 明确提示“有新版本”时为 True：此时新版可能已下载，
+    # 重启 MAA 才能应用；asst.log 里的版本变化说明新版本已经在跑了。
+    requires_restart: bool = False
 
     @property
     def title(self) -> str:
@@ -2010,6 +2227,7 @@ class UpdateEvent:
             "time": self.ts.strftime("%Y-%m-%d %H:%M:%S"),
             "source": self.source,
             "project": self.project,
+            "requires_restart": self.requires_restart,
         }
 
 
@@ -2063,6 +2281,7 @@ def parse_update_event(event: GuiEvent) -> Optional[UpdateEvent]:
         detail=detail,
         ts=event.ts,
         source=message,
+        requires_restart=True,
     )
 
 
@@ -2274,6 +2493,16 @@ class TaskState:
         attempt.state = "error"
         attempt.reason = reason
         self.state = "error"
+        self.end = ts
+        self.reason = reason
+
+    def interrupt(self, ts: datetime, reason: str = "任务被中断") -> None:
+        if self.attempts:
+            attempt = self.attempts[-1]
+            attempt.end = ts
+            attempt.state = "error"
+            attempt.reason = reason
+        self.state = "pending"
         self.end = ts
         self.reason = reason
 
@@ -2558,7 +2787,13 @@ class Run:
         ):
             return "failed"
         if self.stopped:
-            return "cancelled"
+            # MXU_KILLPROC 会让 MaaEnd 自己退出；已经跑过任务时按实际结果收尾，
+            # 只有完全没开始/没有结果才叫 cancelled。
+            progressed = any(
+                item.state in ("completed", "error") for item in expected
+            )
+            if not progressed:
+                return "cancelled"
         if self.timed_out:
             return "timeout"
 
@@ -2886,17 +3121,31 @@ def build_text_report(report: Dict[str, Any]) -> str:
     return report_to_text(report)
 
 
-def update_to_text(update: UpdateEvent) -> str:
+def update_to_text(update: UpdateEvent, cfg: Optional[Dict[str, Any]] = None) -> str:
     lines = ["🔔 %s" % update.title]
     if update.version:
         lines.append("版本：%s" % update.version)
     lines.append("时间：%s" % update.ts.strftime("%Y-%m-%d %H:%M:%S"))
     if update.kind == "resource":
         lines.append("说明：MAA 已检测到新的资源版本，建议打开 MAA 更新资源。")
+    elif update.requires_restart:
+        lines.append("说明：MAA 已有新版本，需要重启 MAA 才能应用更新。")
     else:
         lines.append("说明：MAA 已有新版本，建议打开 MAA 检查更新。")
+    if update.requires_restart:
+        lines.append(
+            "处理：空闲时会自动重启 MAA。"
+            if auto_restart_maa_enabled(cfg)
+            else "处理：可运行 maa-notify restart-maa，或点菜单栏「重启 MAA」。"
+        )
     lines.append("日志：%s" % update.source)
     return "\n".join(lines)
+
+
+def auto_restart_maa_enabled(cfg: Optional[Dict[str, Any]]) -> bool:
+    if not cfg:
+        return False
+    return bool((cfg.get("policy") or {}).get("auto_restart_maa_on_update", False))
 
 
 def build_update_payload(update: UpdateEvent, cfg: Dict[str, Any]) -> Dict[str, Any]:
@@ -2904,7 +3153,7 @@ def build_update_payload(update: UpdateEvent, cfg: Dict[str, Any]) -> Dict[str, 
     notify = get_notify(cfg)
     provider = notify["provider"]
     title = "🔔 %s" % update.title
-    text = update_to_text(update)
+    text = update_to_text(update, cfg)
 
     if provider == "feishu":
         template = "blue" if update.kind == "resource" else "purple"
@@ -2918,6 +3167,14 @@ def build_update_payload(update: UpdateEvent, cfg: Dict[str, Any]) -> Dict[str, 
                 update.detail,
             ]
         )
+        if update.requires_restart:
+            if auto_restart_maa_enabled(cfg):
+                content += "\n\n**重启**：空闲时会自动重启 MAA 应用更新。"
+            else:
+                content += (
+                    "\n\n**重启**：需要重启 MAA 才能应用更新；"
+                    "可在设置里开启自动重启，或运行「maa-notify restart-maa」。"
+                )
         if keyword and keyword not in content and keyword not in title:
             content += "\n\n" + keyword
 
@@ -2948,7 +3205,7 @@ def build_update_payload(update: UpdateEvent, cfg: Dict[str, Any]) -> Dict[str, 
         return {
             "title": title,
             "body": text,
-            "group": report.get("project_name") or "MAA",
+            "group": PROJECT_NAMES.get(update.project, "MAA"),
         }
 
     if provider == "dingtalk":
@@ -3310,11 +3567,19 @@ class Watcher:
             self.state.get("pending_quit_at")
         )
         self.pending_quit_slot: str = str(self.state.get("pending_quit_slot") or "")
+        self.pending_restart_at: Optional[datetime] = parse_iso(
+            self.state.get("pending_restart_at")
+        )
+        self.pending_restart_version: str = str(
+            self.state.get("pending_restart_version") or ""
+        )
         self.last_auto_check = 0.0
         self.keeper = KeepAwake()
         self.last_wake_attempt = 0.0
         self.awake_until: Optional[datetime] = None
         self.awake_capped = False
+        self.prestart_woken: set = set()
+        self.poststart_activated: set = set()
         self._stop = False
 
     # -- 生命周期 ----------------------------------------------------------
@@ -3511,6 +3776,10 @@ class Watcher:
     def _keep_awake_max(self) -> int:
         return int(self.cfg["policy"].get("keep_awake_max_minutes", 240))
 
+    def _activate_target(self) -> None:
+        """把前台应用带到最前；MAA 不需要，MaaEnd 重写。"""
+        return
+
     def _wake_before_slot(self, now: datetime) -> None:
         """任务开始前几秒再唤醒一次，避免定时器恰好落在睡眠/锁屏之后。"""
         prestart = int(self.cfg["policy"].get("wake_prestart_seconds", 10))
@@ -3526,12 +3795,48 @@ class Watcher:
                 self.prestart_woken.add(key)
                 if len(self.prestart_woken) > 20:
                     self.prestart_woken = set(sorted(self.prestart_woken)[-20:])
+                state = screen_state()
+                if state.get("locked"):
+                    log.warning("任务前检测到锁屏，定时可能不会触发（%s）", key)
+                elif state.get("awake") is False:
+                    log.info("任务前显示器处于睡眠（%s）", key)
                 if wake_display():
                     log.info("任务前 %d 秒再次唤醒屏幕（%s）", prestart, key)
                 else:
                     log.warning("任务前再次唤醒屏幕失败（%s）", key)
+                self._activate_target()
                 if self._keep_awake_enabled():
                     self.keeper.start()
+                return
+
+    def _slot_wake_done(self, key: str) -> bool:
+        """这次运行是否已经有最终结果（推送成功/忽略/待补发/dry-run）。"""
+        status = (self.state.get("handled_slots") or {}).get(key)
+        return str(status or "") in ("sent", "ignored", "pending", "dry_run")
+
+    def _retry_after_slot(self, now: datetime) -> None:
+        """到点后仍没检测到运行，再唤醒并激活一次目标窗口。"""
+        if self.active is not None:
+            return
+        for hour, minute in self.schedule:
+            slot = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            delta = (now - slot).total_seconds()
+            if 5 <= delta <= 90:
+                key = slot.strftime("%Y-%m-%dT%H:%M")
+                if key in self.poststart_activated:
+                    return
+                self.poststart_activated.add(key)
+                if len(self.poststart_activated) > 20:
+                    self.poststart_activated = set(
+                        sorted(self.poststart_activated)[-20:]
+                    )
+                if (screen_state() or {}).get("locked"):
+                    log.warning("到点时仍处于锁屏，无法自动解锁（%s）", key)
+                log.warning(
+                    "到点后仍未检测到终末地运行，再次唤醒并激活窗口（%s）", key
+                )
+                wake_display()
+                self._activate_target()
                 return
 
     def _check_wake(self, now: datetime) -> None:
@@ -3551,10 +3856,15 @@ class Watcher:
             return
 
         self._wake_before_slot(now)
+        self._retry_after_slot(now)
 
         window = wake_window_for(self.schedule, now, self._wake_lead(), self._grace())
         if window is not None:
             window_key = window[1]
+            # 运行已经结束（或本 slot 已判定漏跑/忽略）就释放，
+            # 不要为了 grace 窗口把屏幕多占半小时。
+            if self.active is None and self._slot_wake_done(window_key):
+                window_key = ""
         elif self.active is not None:
             window_key = "active-run"
         else:
@@ -3562,7 +3872,7 @@ class Watcher:
 
         if not window_key:
             if self.keeper.active:
-                log.info("定时窗口结束且没有进行中的运行，释放防睡眠")
+                log.info("定时窗口内已无进行中的运行，释放防睡眠")
                 self.keeper.stop()
             self.awake_until = None
             self.awake_capped = False
@@ -3650,6 +3960,7 @@ class Watcher:
 
         self._check_active(now)
         self._check_pending_quit(now)
+        self._check_pending_restart(now)
         self._check_missed(now)
         self._flush_pending(now)
         self._save_if_due(now)
@@ -3927,6 +4238,8 @@ class Watcher:
                     self._enqueue_pending(key, payload, bucket="handled_updates")
                     handled[key] = "pending"
 
+        self._schedule_maa_restart(update, now)
+
         # 只保留最近 50 条，避免 state.json 无限增长。
         for old_key in list(handled)[:-50]:
             handled.pop(old_key, None)
@@ -3938,9 +4251,94 @@ class Watcher:
             return False
         return bool(get_notify(self.cfg).get("notify_on_update", True))
 
+    # -- 更新后重启 MAA ----------------------------------------------------
+
+    def _restart_update_policy(self) -> Tuple[bool, int]:
+        policy = self.cfg.get("policy") or {}
+        try:
+            delay = max(0, int(policy.get("auto_restart_delay_seconds", 120) or 0))
+        except (TypeError, ValueError):
+            delay = 120
+        return auto_restart_maa_enabled(self.cfg), delay
+
+    def _schedule_maa_restart(self, update: UpdateEvent, now: datetime) -> None:
+        """MAA 有新版本且开了自动重启时，安排一次空闲重启。"""
+        if not update.requires_restart:
+            return
+        enabled, delay = self._restart_update_policy()
+        if not enabled:
+            return
+        if bool((self.cfg.get("policy") or {}).get("auto_quit_maa", False)):
+            log.info(
+                "已开启运行结束后自动退出，MAA 会在下次启动时应用更新，跳过额外重启"
+            )
+            return
+        if self.state.get("pending_restart_at"):
+            return
+        at = now + timedelta(seconds=delay)
+        self.pending_restart_at = at
+        self.pending_restart_version = update.version
+        self.state["pending_restart_at"] = iso(at)
+        self.state["pending_restart_version"] = update.version
+        log.info(
+            "MAA 有新版本 %s，计划在空闲时重启（%s）",
+            update.version or "",
+            at.strftime("%Y-%m-%d %H:%M:%S"),
+        )
+
+    def _check_pending_restart(self, now: datetime) -> None:
+        at = getattr(self, "pending_restart_at", None)
+        if at is None:
+            return
+        enabled, _ = self._restart_update_policy()
+        if not enabled:
+            self._clear_pending_restart()
+            return
+        if self.active is not None:
+            return
+        if now < at:
+            return
+        version = getattr(self, "pending_restart_version", "")
+        if getattr(self, "dry_run", False):
+            log.info("dry-run：跳过重启 MAA（%s）", version or "未知版本")
+            self._clear_pending_restart()
+            self._save_state()
+            return
+        if self._maa_running() is False:
+            log.info("MAA 未在运行，取消重启计划；下次启动会应用更新")
+            self._clear_pending_restart()
+            self._save_state()
+            return
+
+        log.info("当前空闲，重启 MAA 以应用更新（%s）", version or "未知版本")
+        result = restart_maa(self.cfg)
+        self.state["last_maa_restart"] = {
+            "time": now.strftime("%Y-%m-%d %H:%M:%S"),
+            "version": version,
+            "ok": bool(result.get("ok")),
+            "error": str(result.get("error") or ""),
+        }
+        if result.get("ok"):
+            log.info("已重启 MAA%s", "，新进程已启动" if result.get("launched") else "")
+        else:
+            log.warning("重启 MAA 失败：%s", result.get("error") or "未知错误")
+        self._clear_pending_restart()
+        self._save_state()
+
+    def _clear_pending_restart(self) -> None:
+        self.pending_restart_at = None
+        self.pending_restart_version = ""
+        self.state.pop("pending_restart_at", None)
+        self.state.pop("pending_restart_version", None)
+
     def _finalize(self, run: Run, now: datetime) -> None:
         if run.end_time is None:
             run.end_time = run.last_activity or now
+        if run.stopped:
+            for task in run.tasks:
+                if task.expected and task.state == "running":
+                    task.interrupt(run.end_time, "MaaEnd 自己退出时未完成")
+                    log.warning("任务被中断：%s", task.display)
         run.status = run.classify()
         report = build_report(run, self.cfg)
         key = run.slot_key
@@ -4182,6 +4580,17 @@ class MaaEndWatcher(Watcher):
         self.awake_until: Optional[datetime] = None
         self.awake_capped = False
         self.prestart_woken: set = set()
+        self.poststart_activated: set = set()
+        # 这些“本次 slot 已做过”的集合要跨 watcher 重启保留，
+        # 否则设置一保存（watcher 重启）就可能对同一个 slot 重复拉起。
+        self.direct_triggered: set = set(
+            str(item) for item in (self.state.get("direct_triggered") or [])
+        )
+        self.game_prelaunched: set = set(
+            str(item) for item in (self.state.get("game_prelaunched") or [])
+        )
+        self.direct_blocked: set = set()
+        self.pretask_started_at: Optional[datetime] = None
         self.pending_start: Optional[Dict[str, Any]] = None
         self._run_instance_name = ""
         self.buffered_core: List[MaaEndEvent] = []
@@ -4413,6 +4822,8 @@ class MaaEndWatcher(Watcher):
             event = parse_maaend_app_line(line)
             if event:
                 self._on_app_event(event, now)
+        self._check_game_prelaunch(now)
+        self._check_direct_trigger(now)
 
         self._check_version(now)
         self._check_active(now)
@@ -4453,6 +4864,9 @@ class MaaEndWatcher(Watcher):
             return
         if kind == "schedule_trigger":
             self.last_trigger = event.ts
+            return
+        if kind == "pretask_started":
+            self.pretask_started_at = event.ts
             return
         if kind == "run_start":
             if self.active is not None:
@@ -4668,6 +5082,126 @@ class MaaEndWatcher(Watcher):
             return str(resources[0].get("hash") or "")
         return ""
 
+    def _check_game_prelaunch(self, now: datetime) -> None:
+        section = self.cfg.get("maaend") or {}
+        if not section.get("prelaunch_game"):
+            return
+        lead = int(section.get("game_prelaunch_seconds", 600))
+        if lead <= 0:
+            return
+        port = int(section.get("playcover_port") or 1718)
+        for hour, minute in self.schedule:
+            slot = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            delta = (slot - now).total_seconds()
+            if delta < 0 or delta > lead:
+                continue
+            key = slot.strftime("%Y-%m-%dT%H:%M")
+            if key in self.game_prelaunched:
+                return
+            self.game_prelaunched.add(key)
+            self.game_prelaunched = set(sorted(self.game_prelaunched)[-20:])
+            self.state["game_prelaunched"] = sorted(self.game_prelaunched)
+            self._save_state()
+            if playcover_port_open(port):
+                log.info("任务前检查：PlayCover 游戏已在运行（%s）", key)
+                return
+            log.info("任务前预启动 PlayCover 游戏（%s）", key)
+            launch_playcover_game(self.cfg)
+            return
+
+    def _direct_launch(self) -> bool:
+        section = self.cfg.get("maaend") or {}
+        if section.get("prelaunch_game") and not playcover_port_open(
+            int(section.get("playcover_port") or 1718)
+        ):
+            log.info("直接触发前 PlayCover 未就绪，尝试启动游戏")
+            launch_playcover_game(self.cfg)
+        app_path = str(section.get("app_path") or MAAEND_APP_PATH)
+        if self._maa_running():
+            log.info("直接触发：先退出 MaaEnd")
+            self._quit_maa()
+            deadline = time.time() + 12
+            while time.time() < deadline:
+                if self._maa_running() is False:
+                    break
+                time.sleep(0.5)
+            if self._maa_running() is not False:
+                log.warning("直接触发失败：MaaEnd 没有退出")
+                return False
+        args = ["/usr/bin/open", "-a", app_path, "--args", "--autostart"]
+        if self.instance_name:
+            args.extend(["-i", self.instance_name])
+        args.append("-q")
+        try:
+            proc = subprocess.run(
+                args,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=20,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("直接触发 MaaEnd 异常：%s", exc)
+            return False
+        if proc.returncode != 0:
+            log.warning("直接触发 MaaEnd 失败，open 返回 %s", proc.returncode)
+            return False
+        self.pending_start = None
+        self._seen_core = set()
+        log.info("已直接触发 MaaEnd（--autostart -i %s -q）", self.instance_name)
+        return True
+
+    def _check_direct_trigger(self, now: datetime) -> None:
+        """direct 模式：应用内定时器没触发时，到点后改为启动时直接执行。"""
+        section = self.cfg.get("maaend") or {}
+        if str(section.get("start_mode") or "launch") != "direct":
+            return
+        delay = int(section.get("direct_trigger_delay_seconds", 65))
+        for hour, minute in self.schedule:
+            slot = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            delta = (now - slot).total_seconds()
+            if delta < delay or delta > 180:
+                continue
+            key = slot.strftime("%Y-%m-%dT%H:%M")
+            if key in self.direct_triggered:
+                return
+            # 这一场已经检测到/推送过（例如刚跑完 watcher 又重启），
+            # 不能再杀一次 MaaEnd 重新触发。
+            if (self.state.get("handled_slots") or {}).get(key):
+                return
+            if self.active is not None or self.pending_start is not None:
+                return
+            if self.last_trigger and (
+                now - self.last_trigger
+            ).total_seconds() <= 300:
+                return
+            if self.pretask_started_at and (
+                now - self.pretask_started_at
+            ).total_seconds() <= 300:
+                return
+            # 锁屏时 MaaEnd 的界面定时本来就不会触发，强行拉起只会
+            # 让任务跑一半失败/取消，还反复把 App 调起来。
+            if (screen_state() or {}).get("locked"):
+                if key not in self.direct_blocked:
+                    self.direct_blocked.add(key)
+                    log.warning(
+                        "屏幕已锁定，跳过直接触发终末地任务（%s）；"
+                        "解锁后可在 MaaEnd 手动开始",
+                        key,
+                    )
+                return
+            self.direct_triggered.add(key)
+            self.direct_triggered = set(sorted(self.direct_triggered)[-20:])
+            self.state["direct_triggered"] = sorted(self.direct_triggered)
+            self._save_state()
+            log.warning(
+                "到点 %d 秒仍未触发应用内定时，改用直接启动（%s）",
+                int(delta),
+                key,
+            )
+            if self._direct_launch():
+                self.last_trigger = now
+            return
+
     def _check_version(self, now: datetime) -> None:
         current = str(self.project_info.interface.get("version") or "")
         previous = str(self.state.get("maaend_version") or "")
@@ -4879,6 +5413,22 @@ class MaaEndWatcher(Watcher):
         except Exception:  # noqa: BLE001
             return None
 
+    def _activate_target(self) -> None:
+        try:
+            subprocess.run(
+                [
+                    "/usr/bin/osascript",
+                    "-e",
+                    'tell application id "com.maaend.app" to activate',
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                check=False,
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.debug("激活 MaaEnd 窗口失败：%s", exc)
+
     def _has_schedule_policy(self) -> bool:
         if self.instance is None:
             return False
@@ -4912,6 +5462,10 @@ class MaaEndWatcher(Watcher):
         pids = self._game_pids()
         if not pids:
             return True
+        if terminate_playcover_game(self.cfg) and not self._game_pids():
+            log.info("原生 terminate 已关闭 PlayCover 游戏")
+            return True
+        pids = self._game_pids()
         for pid in pids:
             try:
                 os.kill(pid, signal.SIGTERM)
@@ -5836,7 +6390,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=str(DEFAULT_CONFIG_PATH),
         help="配置文件路径（默认与脚本同目录的 config.json）",
     )
-    parser.add_argument("--dry-run", action="store_true", help="只打印，不实际发送飞书")
+    parser.add_argument("--dry-run", action="store_true", help="只打印，不发送、不启停 App")
     parser.add_argument("--verbose", action="store_true", help="输出 debug 日志")
     parser.add_argument(
         "--state-dir",
@@ -5850,7 +6404,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run",
         action="store_true",
         default=argparse.SUPPRESS,
-        help="只打印，不实际发送飞书",
+        help="只打印，不发送、不启停 App",
     )
 
     sub.add_parser("watch", parents=[common], help="常驻监控（launchd 使用）")
@@ -5911,6 +6465,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     sub.add_parser("test", parents=[common], help="发送一张测试卡片")
+
+    restart = sub.add_parser(
+        "restart-maa",
+        parents=[common],
+        help="重启 MAA（让已下载/待安装的更新生效）",
+    )
+    restart.add_argument("--json", action="store_true", help="以 JSON 输出结果")
+    restart.add_argument(
+        "--timeout",
+        type=int,
+        default=15,
+        help="等待 MAA 退出的秒数，默认 15",
+    )
 
     maaend_update = sub.add_parser(
         "maaend-update",
@@ -5977,6 +6544,33 @@ def cmd_sync_maa_schedule(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     return 0
 
 
+def cmd_restart_maa(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
+    result = restart_maa(
+        cfg,
+        dry_run=bool(getattr(args, "dry_run", False)),
+        wait_seconds=max(1, int(getattr(args, "timeout", 15) or 15)),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False))
+    elif getattr(args, "dry_run", False):
+        print(
+            "dry-run：将%s MAA，使其应用更新。"
+            % ("退出并重新启动" if result["was_running"] else "启动")
+        )
+    elif result.get("ok"):
+        print(
+            "MAA 已重启，新进程已启动。"
+            if result["was_running"]
+            else "MAA 未在运行，已启动。"
+        )
+    else:
+        print(
+            "重启 MAA 失败：%s" % (result.get("error") or "未知错误"),
+            file=sys.stderr,
+        )
+    return 0 if result.get("ok") else 1
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -6018,6 +6612,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             return cmd_sync_maaend_schedule(args, cfg)
         if args.command == "maaend-update":
             return cmd_maaend_update(args, cfg)
+        if args.command == "restart-maa":
+            return cmd_restart_maa(args, cfg)
         if args.command == "wake":
             return cmd_wake(args, cfg)
         if args.command == "test":

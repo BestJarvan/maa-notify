@@ -9,6 +9,7 @@ BUILD="$SRC/menuapp/build"
 ROOT="$DIST/MaaNotify-$VERSION"
 ZIP="$DIST/MaaNotify-$VERSION.zip"
 DMG="$DIST/MaaNotify-$VERSION.dmg"
+SPARKLE_ZIP="$DIST/MaaNotify-$VERSION-sparkle.zip"
 
 MAA_NOTIFY_VERSION="$VERSION" bash "$SRC/menuapp/build.sh" "$BUILD"
 
@@ -23,9 +24,13 @@ cp "$SRC/README.md" "$ROOT/"
 cp "$SRC/LICENSE" "$ROOT/"
 chmod +x "$ROOT/install_menuapp.sh" "$ROOT/安装.command"
 
-rm -f "$ZIP" "$ZIP.sha256" "$DMG" "$DMG.sha256"
+rm -f "$ZIP" "$ZIP.sha256" "$DMG" "$DMG.sha256" "$SPARKLE_ZIP" "$SPARKLE_ZIP.sha256"
 ditto -c -k --norsrc --keepParent "$ROOT" "$ZIP"
 shasum -a 256 "$ZIP" > "$ZIP.sha256"
+
+# Sparkle 更新包只放 .app（不能带安装目录），由 appcast 引用。
+ditto -c -k --sequesterRsrc --keepParent "$BUILD/MaaNotify.app" "$SPARKLE_ZIP"
+shasum -a 256 "$SPARKLE_ZIP" > "$SPARKLE_ZIP.sha256"
 
 # DMG 根目录直接放安装文件，挂载后双击“安装.command”即可。
 hdiutil create \
@@ -38,6 +43,8 @@ shasum -a 256 "$DMG" > "$DMG.sha256"
 echo "打包完成："
 echo "  $ZIP"
 echo "  $DMG"
+echo "  $SPARKLE_ZIP"
 echo "校验："
 echo "  $ZIP.sha256"
 echo "  $DMG.sha256"
+echo "  $SPARKLE_ZIP.sha256"

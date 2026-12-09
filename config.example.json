@@ -49,7 +49,13 @@
     "auto_install_update": false,
     "update_relaunch": true,
     "update_cache_dir": "~/Library/Application Support/MXU/cache",
-    "update_check_seconds": 600
+    "update_check_seconds": 600,
+    "direct_trigger_delay_seconds": 65,
+    "prelaunch_game": true,
+    "game_prelaunch_seconds": 300,
+    "playcover_port": 1718,
+    "playcover_launcher": "~/Applications/MaaNotify.app/Contents/MacOS/PlayCoverLauncher",
+    "game_bundle_id": "com.hypergryph.endfield"
   },
   "policy": {
     "grace_minutes": 30,
@@ -61,6 +67,8 @@
     "include_closedown": false,
     "auto_start_maa": false,
     "auto_quit_maa": false,
+    "auto_restart_maa_on_update": false,
+    "auto_restart_delay_seconds": 120,
     "auto_start_lead_minutes": 5,
     "auto_quit_delay_seconds": 60,
     "wake_screen": true,

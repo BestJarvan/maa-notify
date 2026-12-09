@@ -216,6 +216,213 @@ class TestUpdateNotification(unittest.TestCase):
             watcher.state["handled_updates"]["app:v6.24.0"], "dry_run"
         )
         self.assertEqual(watcher.state["last_update"]["kind"], "app")
+        # asst.log 的版本变化说明新版本已经在运行，不需要再重启。
+        self.assertNotIn("pending_restart_at", watcher.state)
+
+
+class TestMaaRestart(unittest.TestCase):
+    def cfg(self):
+        cfg = mn.deep_merge(mn.DEFAULT_CONFIG, {})
+        cfg["maa"]["app_path"] = "/Applications/MAA.app"
+        return cfg
+
+    def test_dry_run_does_not_touch_processes(self):
+        with mock.patch.object(mn, "maa_process_running", return_value=True), \
+             mock.patch.object(mn, "read_maa_version", return_value="v6.23.3"), \
+             mock.patch.object(mn, "quit_maa_app") as quit_app, \
+             mock.patch.object(mn, "open_maa_app") as open_app:
+            result = mn.restart_maa(self.cfg(), dry_run=True)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["error"], "dry-run")
+        self.assertEqual(result["version_before"], "v6.23.3")
+        quit_app.assert_not_called()
+        open_app.assert_not_called()
+
+    def test_restart_running_maa(self):
+        with mock.patch.object(mn, "maa_process_running", return_value=True), \
+             mock.patch.object(mn, "read_maa_version", return_value="v6.23.3"), \
+             mock.patch.object(mn, "quit_maa_app", return_value=(True, "ok")) as quit_app, \
+             mock.patch.object(mn, "open_maa_app", return_value=True) as open_app:
+            result = mn.restart_maa(self.cfg(), wait_seconds=3)
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["was_running"])
+        self.assertTrue(result["launched"])
+        quit_app.assert_called_once()
+        open_app.assert_called_once()
+
+    def test_restart_when_not_running_only_opens(self):
+        with mock.patch.object(mn, "maa_process_running", return_value=False), \
+             mock.patch.object(mn, "read_maa_version", return_value="v6.23.3"), \
+             mock.patch.object(mn, "quit_maa_app") as quit_app, \
+             mock.patch.object(mn, "open_maa_app", return_value=True):
+            result = mn.restart_maa(self.cfg())
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["was_running"])
+        quit_app.assert_not_called()
+
+    def test_restart_aborts_when_quit_fails(self):
+        with mock.patch.object(mn, "maa_process_running", return_value=True), \
+             mock.patch.object(mn, "read_maa_version", return_value="v6.23.3"), \
+             mock.patch.object(
+                 mn, "quit_maa_app", return_value=(False, "MAA 未能退出")
+             ), \
+             mock.patch.object(mn, "open_maa_app") as open_app:
+            result = mn.restart_maa(self.cfg())
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "MAA 未能退出")
+        open_app.assert_not_called()
+
+    def test_quit_escalates_to_sigterm(self):
+        state = {"running": True}
+        commands = []
+
+        def fake_run(cmd, **kwargs):
+            commands.append(cmd)
+            if cmd[0] == "/usr/bin/pkill":
+                state["running"] = False
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+        ticks = iter(range(0, 1000))
+
+        def fake_time():
+            return next(ticks)
+
+        with mock.patch.object(
+            mn, "maa_process_running", side_effect=lambda cfg: state["running"]
+        ), mock.patch.object(mn.subprocess, "run", side_effect=fake_run), \
+             mock.patch.object(mn.time, "sleep", return_value=None), \
+             mock.patch.object(mn.time, "time", side_effect=fake_time):
+            ok, message = mn.quit_maa_app(self.cfg(), wait_seconds=1)
+        self.assertTrue(ok)
+        self.assertIn("SIGTERM", message)
+        self.assertTrue(any(cmd[0] == "/usr/bin/pkill" for cmd in commands))
+
+
+class TestUpdateRestartWiring(unittest.TestCase):
+    def fake_watcher(self, delay=60):
+        cfg = mn.deep_merge(mn.DEFAULT_CONFIG, {})
+        cfg["policy"]["auto_restart_maa_on_update"] = True
+        cfg["policy"]["auto_restart_delay_seconds"] = delay
+        watcher = object.__new__(mn.Watcher)
+        watcher.cfg = cfg
+        watcher.state = mn.default_state(dt("2026-12-01 00:00:00"))
+        watcher.active = None
+        watcher.dry_run = True
+        watcher.feishu_ready = False
+        watcher.tail = SimpleNamespace(offset=0, ident=None)
+        watcher.pending_restart_at = None
+        watcher.pending_restart_version = ""
+        return watcher
+
+    def app_update(self, requires_restart=True):
+        return mn.UpdateEvent(
+            kind="app",
+            version="v6.24.0",
+            detail="MAA 检测到新版本：v6.24.0",
+            ts=dt("2026-12-01 10:00:00"),
+            source="发现新版本：v6.24.0",
+            requires_restart=requires_restart,
+        )
+
+    def test_app_update_is_detected_from_gui_log(self):
+        update = mn.parse_update_event(ev("2026-12-01 10:00:00", "发现新版本：v6.24.0"))
+        assert update is not None
+        self.assertTrue(update.requires_restart)
+        resource = mn.parse_update_event(
+            ev("2026-12-01 10:00:00", "发现新资源版本：2026-11-27 11:30:55.000")
+        )
+        assert resource is not None
+        self.assertFalse(resource.requires_restart)
+
+    def test_enabled_schedules_restart(self):
+        watcher = self.fake_watcher()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            mn, "STATE_PATH", Path(tmp) / "state.json"
+        ):
+            watcher._handle_update(self.app_update(), dt("2026-12-01 10:00:00"))
+        self.assertEqual(
+            watcher.pending_restart_at, dt("2026-12-01 10:01:00")
+        )
+        self.assertEqual(watcher.state["pending_restart_version"], "v6.24.0")
+        self.assertIn("pending_restart_at", watcher.state)
+
+    def test_disabled_does_not_schedule(self):
+        watcher = self.fake_watcher()
+        watcher.cfg["policy"]["auto_restart_maa_on_update"] = False
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            mn, "STATE_PATH", Path(tmp) / "state.json"
+        ):
+            watcher._handle_update(self.app_update(), dt("2026-12-01 10:00:00"))
+        self.assertIsNone(watcher.pending_restart_at)
+        self.assertNotIn("pending_restart_at", watcher.state)
+
+    def test_auto_quit_supersedes_restart(self):
+        watcher = self.fake_watcher()
+        watcher.cfg["policy"]["auto_quit_maa"] = True
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            mn, "STATE_PATH", Path(tmp) / "state.json"
+        ):
+            watcher._handle_update(self.app_update(), dt("2026-12-01 10:00:00"))
+        self.assertIsNone(watcher.pending_restart_at)
+        self.assertNotIn("pending_restart_at", watcher.state)
+
+    def test_restart_waits_for_delay_and_idle(self):
+        watcher = self.fake_watcher(delay=0)
+        watcher.pending_restart_at = dt("2026-12-01 10:00:00")
+        watcher.pending_restart_version = "v6.24.0"
+        watcher.dry_run = False
+        restarted = []
+        watcher._maa_running = lambda: True
+        watcher._save_state = lambda *args, **kwargs: None
+        with mock.patch.object(
+            mn, "restart_maa", side_effect=lambda cfg: restarted.append(True) or {"ok": True}
+        ):
+            watcher.active = SimpleNamespace()
+            watcher._check_pending_restart(dt("2026-12-01 10:00:01"))
+            self.assertEqual(restarted, [])
+            watcher.active = None
+            watcher.pending_restart_at = dt("2026-12-01 10:05:00")
+            watcher._check_pending_restart(dt("2026-12-01 10:00:01"))
+            self.assertEqual(restarted, [])
+            watcher._check_pending_restart(dt("2026-12-01 10:05:01"))
+        self.assertEqual(restarted, [True])
+        self.assertIsNone(watcher.pending_restart_at)
+        self.assertNotIn("pending_restart_at", watcher.state)
+        self.assertTrue(watcher.state["last_maa_restart"]["ok"])
+
+    def test_restart_skipped_when_maa_closed(self):
+        watcher = self.fake_watcher(delay=0)
+        watcher.pending_restart_at = dt("2026-12-01 10:00:00")
+        watcher.pending_restart_version = "v6.24.0"
+        watcher.dry_run = False
+        watcher._maa_running = lambda: False
+        watcher._save_state = lambda *args, **kwargs: None
+        with mock.patch.object(mn, "restart_maa") as restart:
+            watcher._check_pending_restart(dt("2026-12-01 10:00:01"))
+        restart.assert_not_called()
+        self.assertIsNone(watcher.pending_restart_at)
+
+    def test_restart_payload_mentions_restart(self):
+        cfg = mn.deep_merge(
+            mn.DEFAULT_CONFIG,
+            {"notify": {"provider": "feishu", "webhook": "https://example.invalid"}},
+        )
+        payload = mn.build_update_payload(self.app_update(), cfg)
+        content = payload["card"]["elements"][0]["text"]["content"]
+        self.assertIn("需要重启 MAA", content)
+        self.assertIn("restart-maa", content)
+        cfg["policy"]["auto_restart_maa_on_update"] = True
+        payload = mn.build_update_payload(self.app_update(), cfg)
+        content = payload["card"]["elements"][0]["text"]["content"]
+        self.assertIn("自动重启", content)
+
+    def test_bark_update_payload_has_group(self):
+        cfg = mn.deep_merge(
+            mn.DEFAULT_CONFIG,
+            {"notify": {"provider": "bark", "webhook": "https://example.invalid"}},
+        )
+        payload = mn.build_update_payload(self.app_update(), cfg)
+        self.assertIn("group", payload)
 
 
 class TestTaskMapping(unittest.TestCase):
@@ -566,11 +773,27 @@ class TestRealLogs(unittest.TestCase):
         cfg["maa"]["daily_tasks_plist"] = str(path)
         return cfg
 
+    def _asst_error_available(self) -> bool:
+        """本机 asst 日志是否还保留 2026-11-23 07:0x 的错误行。"""
+        for key in ("asst_log", "asst_bak_log"):
+            path = mn.expand_path(self.cfg["maa"][key])
+            if not path.exists():
+                continue
+            for line in mn.read_tail_lines(path):
+                if (
+                    mn.ASST_ERR_RE.match(line)
+                    and "2026-11-23 07:0" in line
+                ):
+                    return True
+        return False
+
     def test_replay_2026_11_23_0702(self):
         if not self.gui.exists():
             self.skipTest("本机没有 MAA gui.log")
         if "2026-11-23 07:02" not in self.gui.read_text(errors="replace"):
             self.skipTest("本机日志不包含 2026-11-23 07:02")
+        if not self._asst_error_available():
+            self.skipTest("本机 asst 日志已轮转，无法校验失败原因")
         start = dt("2026-11-23 07:02")
         end = dt("2026-11-23 07:45")
         report = mn.replay_run(self.historical_cfg(), start, end, "07:02")
@@ -698,11 +921,30 @@ class TestWatcherWake(unittest.TestCase):
         watcher.schedule = [(7, 2)]
         watcher.active = None
         watcher.keeper = self.FakeKeeper()
+        watcher.state = {"handled_slots": {}}
         watcher.awake_until = None
         watcher.awake_capped = False
+        watcher.prestart_woken = set()
         now = dt("2026-11-24 07:01:10")
         watcher.last_wake_attempt = now.timestamp()
         return watcher
+
+    def test_watcher_initializes_prestart_woken(self):
+        cfg = mn.deep_merge(mn.DEFAULT_CONFIG, {})
+        with mock.patch.object(mn, "load_expected_tasks", return_value=[]):
+            with mock.patch.object(mn, "read_schedule", return_value=[(7, 2)]):
+                with mock.patch.object(
+                    mn,
+                    "load_state",
+                    return_value={"installed_at": "2026-11-24T00:00:00"},
+                ):
+                    with mock.patch.object(mn, "GuiTail"):
+                        with mock.patch.object(mn, "ReasonFinder"):
+                            with mock.patch.object(
+                                mn, "check_maa_access", return_value=(True, "", "")
+                            ):
+                                watcher = mn.Watcher(cfg, Path("config.json"))
+        self.assertEqual(watcher.prestart_woken, set())
 
     def test_starts_in_window_and_stops_after(self):
         watcher = self.fake_watcher()
@@ -712,6 +954,30 @@ class TestWatcherWake(unittest.TestCase):
         self.assertIsNotNone(watcher.awake_until)
         watcher._check_wake(dt("2026-11-24 07:40:00"))
         self.assertEqual(watcher.keeper.stops, 1)
+
+    def test_stops_once_run_finished_inside_grace(self):
+        """运行 07:15 结束、grace 到 07:32，不能把屏幕占到 07:32。"""
+        watcher = self.fake_watcher()
+        with mock.patch.object(mn, "screen_state", return_value={"locked": False, "awake": True}):
+            watcher._check_wake(dt("2026-11-24 07:01:10"))
+            watcher.active = SimpleNamespace(slot_key="2026-11-24T07:02")
+            watcher._check_wake(dt("2026-11-24 07:10:00"))
+            self.assertTrue(watcher.keeper.active)
+            watcher.active = None
+            watcher.state["handled_slots"]["2026-11-24T07:02"] = "sent"
+            watcher._check_wake(dt("2026-11-24 07:15:10"))
+        self.assertEqual(watcher.keeper.stops, 1)
+        self.assertFalse(watcher.keeper.active)
+
+    def test_wake_before_slot_once(self):
+        watcher = self.fake_watcher()
+        with mock.patch.object(mn, "wake_display", return_value=True) as wake:
+            with mock.patch.object(
+                mn, "screen_state", return_value={"locked": False, "awake": True}
+            ):
+                watcher._check_wake(dt("2026-11-24 07:01:55"))
+                watcher._check_wake(dt("2026-11-24 07:01:56"))
+        self.assertEqual(wake.call_count, 1)
 
     def test_keeps_awake_during_manual_run(self):
         watcher = self.fake_watcher()

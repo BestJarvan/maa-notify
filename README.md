@@ -9,7 +9,7 @@
 
 <p>
   <img alt="macOS" src="https://img.shields.io/badge/macOS-13%2B-111111?logo=apple&logoColor=white">
-  <img alt="版本" src="https://img.shields.io/badge/版本-1.2.0-2ea44f">
+  <img alt="版本" src="https://img.shields.io/badge/版本-1.3.0-2ea44f">
   <img alt="License" src="https://img.shields.io/badge/License-MIT-blue">
   <a href="https://github.com/BestJarvan/maa-notify/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/BestJarvan/maa-notify?label=release"></a>
   <a href="https://github.com/BestJarvan/maa-notify/actions/workflows/pr-review.yml"><img alt="PR 审核" src="https://github.com/BestJarvan/maa-notify/actions/workflows/pr-review.yml/badge.svg?branch=main"></a>
@@ -28,7 +28,7 @@
 ---
 
 > **只读 MAA 日志，不需要给 Python 开“完全磁盘访问权限”。**<br>
-> 只有你主动开启“自动启停 MAA”时，MaaNotify 才会操作 MAA。
+> 只有你主动开启“自动启停 MAA”“更新后自动重启”，或手动点“重启 MAA”时，MaaNotify 才会操作 MAA。
 
 ## 为什么需要 MaaNotify
 
@@ -67,6 +67,8 @@ MaaNotify 补的是这一段：
 | 终末地 | 监控 MaaEnd（MXU）运行，可与 MAA 单开或同时监控 |
 | 消息机器人 | 飞书 / Lark、通用 Webhook、Bark、钉钉、企业微信 |
 | 更新提醒 | MAA 版本变化、发现新资源版本时各推送一次 |
+| 更新后重启 MAA | 检测到新版本后可在空闲时自动重启 MAA；也可在菜单栏或命令行手动重启 |
+| 自动更新 | 内置 Sparkle：每天检查、自动下载并安装 MaaNotify 新版本，也可手动检查 |
 | MaaEnd 自动更新 | 发现 MXU 已下载的新版 DMG 时，空闲自动整包替换（可关闭） |
 | 消息可选 | 不填机器人也能监控，只是不发送通知 |
 | 自动启停 MAA | 任务前启动、结束后退出，可设置提前量和退出延迟 |
@@ -79,7 +81,7 @@ MaaNotify 补的是这一段：
 
 ### 方式一：DMG（推荐）
 
-1. 打开 [Releases](https://github.com/BestJarvan/maa-notify/releases/latest)，下载 `MaaNotify-1.2.0.dmg`
+1. 打开 [Releases](https://github.com/BestJarvan/maa-notify/releases/latest)，下载 `MaaNotify-1.3.0.dmg`
 2. 双击挂载 DMG
 3. 双击 `安装.command`
 4. 按提示完成安装，菜单栏会出现 MaaNotify 图标
@@ -88,10 +90,10 @@ MaaNotify 补的是这一段：
 
 ### 方式二：ZIP
 
-下载 `MaaNotify-1.2.0.zip`，解压后运行：
+下载 `MaaNotify-1.3.0.zip`，解压后运行：
 
 ```bash
-cd MaaNotify-1.2.0
+cd MaaNotify-1.3.0
 ./install_menuapp.sh
 ```
 
@@ -141,6 +143,113 @@ Webhook 默认固定显示 10 个圆点，点小眼睛或字段本身可以查�
 "notify_on_update": false
 ```
 
+### 更新后重启 MAA
+
+MAA 用 Sparkle 下载更新，**新版本要等 MAA 重启后才会生效**。MaaNotify 检测到
+`gui.log` 里的「发现新版本」后，可以自动在空闲时重启 MAA：
+
+```json
+"policy": {
+  "auto_restart_maa_on_update": true,
+  "auto_restart_delay_seconds": 120
+}
+```
+
+- `auto_restart_maa_on_update`：默认 `false`，不会悄悄操作 MAA；设置窗口的
+  「自动启停」里也有开关；
+- `auto_restart_delay_seconds`：检测到更新后先等多久再重启，默认 120 秒，
+  给 Sparkle 留出下载时间；
+- 自动重启**只会在没有任务运行时执行**，有运行就等它结束；
+- 如果已开启「运行结束后自动退出」，不再额外自动重启：那次退出 + 下次启动就会应用更新；
+- 它看不到“在 MAA 里手动点的、MaaNotify 没跟到”的任务，这类情况请手动重启；
+- 如果 MAA 已经退出，不会为了更新专门启动它，下次启动时 Sparkle 会自行安装；
+- 重启结果写入 `state.json` 的 `last_maa_restart`，可在日志里看到。
+
+不想自动重启时，也可以在菜单栏面板点「重启 MAA」，或执行：
+
+```bash
+python3 maa_notify.py --config config.json restart-maa --json
+```
+
+> 更新提醒卡片里会写明「需要重启 MAA」，并提示当前是否已开启自动重启。
+
+## 自动更新
+
+MaaNotify 内置 [Sparkle](https://sparkle-project.org/)（和 MAA 用的同一套更新框架），
+默认每天检查一次新版本，发现后自动下载、安装并重启，不需要手动下载 DMG。
+
+- 左键菜单栏图标 → 面板顶部「检查更新」按钮；
+- 右键菜单栏图标 →「检查更新…」；
+- 设置窗口右上角「检查更新」按钮，或 通用设置 →「软件更新」；
+- 更新只替换 `MaaNotify.app`，配置、书签、`state.json`、历史记录都在
+  App Support 里，不会丢失；
+- App 包内的 `maa_notify.py` 会在下次启动时自动同步到 App Support，
+  Python 运行时也一起更新；
+- 更新包用 EdDSA 签名校验，签名不匹配会被拒绝。
+
+> **首次升级注意**：1.2.0 及更早版本没有内置更新器，需要手动安装一次带 Sparkle 的
+> 版本（1.3.0+）。之后就能自动更新。
+>
+> 自动更新依赖 GitHub Release 里的 `appcast.xml` 资产，访问地址是
+> `https://github.com/BestJarvan/maa-notify/releases/latest/download/appcast.xml`。
+
+### 本地验证自动更新（不安装）
+
+不想覆盖正在用的 MaaNotify，也可以验证整条 Sparkle 链路：
+
+```bash
+./scripts/test-sparkle-update.sh
+```
+
+脚本会：
+
+1. 用当前代码构建 1.2.0 和 1.2.1 两个测试 App；
+2. 生成一次性的测试 EdDSA key（不碰正式私钥）；
+3. 给 1.2.1 生成本地 appcast，并在 127.0.0.1 起临时 HTTP 服务；
+4. 用 1.2.0 启动（独立 bundle id、临时 App Support），等待它自动升级到 1.2.1；
+5. 用完清理临时目录，**不会替换 `~/Applications/MaaNotify.app`**。
+
+成功时输出：
+
+```text
+更新后版本：1.2.1（期望 1.2.1）
+✅ 自动更新验证通过：下载 → EdDSA 校验 → 替换 App → 重启
+```
+
+排查时用 `KEEP=1 ./scripts/test-sparkle-update.sh` 保留临时目录。需要
+`swiftc`（Xcode Command Line Tools）和 `python3`；本地 feed 不依赖外网。
+
+### 维护者：更新签名
+
+自动更新只需要一个 EdDSA 密钥对。**公钥已经写进 `menuapp/Info.plist`，
+不要重新生成**；只需要把对应的私钥保存为 GitHub Secret：
+
+- 名称：`SPARKLE_ED_PRIVATE_KEY`
+- 值：私钥文件内容（base64 字符串，一次生成、长期复用）
+- 位置：GitHub 仓库 → Settings → Secrets and variables → Actions
+
+发布时 CI 会下载 Sparkle 2.10.1 工具，为 `MaaNotify-<版本>-sparkle.zip`
+生成签名和 `appcast.xml`。
+
+只有在密钥泄露或轮换时才运行：
+
+```bash
+swift scripts/generate-sparkle-key.swift
+```
+
+轮换需要按 Sparkle 的 key rotation 规则保留旧 key 做过渡，否则老用户会收不到更新。
+
+本地生成 appcast（需要 Sparkle 发行版的 `bin/`）：
+
+```bash
+SPARKLE_BIN=/path/to/Sparkle/bin \
+SPARKLE_KEY_FILE=/path/to/private-key \
+./scripts/make-appcast.sh 1.3.0
+```
+
+如果仓库没有配置 `SPARKLE_ED_PRIVATE_KEY`，发布仍会继续，但不会上传
+`appcast.xml` 和 Sparkle 更新包，这一版只能手动下载——CI 会打 warning。
+
 ## 终末地（MaaEnd）
 
 除了 MAA，也可以监控终末地助手 **MaaEnd**（MaaFramework + MXU，v3.4.0 实测）。它和 MAA 可以单开，也可以同时监控。
@@ -163,6 +272,7 @@ Webhook 默认固定显示 10 个圆点，点小眼睛或字段本身可以查�
 - `instance`：MXU 里的实例名（设置里能看到，例如“全套日常”）；
 - `start_mode`：
   - `launch`（默认）：到点前 `auto_start_lead_minutes` 分钟（默认 5）拉起 MaaEnd，但**不直接开始任务**；真正执行仍由 MaaEnd 的应用内定时在整点触发——和 MAA 的行为一致；
+  - `direct`：到点后 `direct_trigger_delay_seconds`（默认 65 秒）仍没有检测到应用内定时触发时，强制退出并用 `--autostart -i <实例> -q` 重开 MaaEnd，直接执行任务。**每个定时只触发一次**，状态会写入 `state-maaend.json`，watcher 重启不会重复拉起；已处理过的定时、正在运行和锁屏时会跳过。适合定时同步不可靠的场景；
   - `monitor`：完全不拉起，适合 MaaEnd 常驻/开机自启的场景。
 - `schedule_times`：MaaNotify 的定时（漏跑提醒、屏幕唤醒、提前量都以它为准）。
 
@@ -253,6 +363,7 @@ MaaNotify 通过系统文件选择框获得 MAA Data 目录的访问权限，再
 
 - 定时前自动唤醒屏幕并启动 MAA；
 - 任务结束后自动退出 MAA；
+- MAA 有新版本时，在空闲时自动重启 MAA 以应用更新；
 - 提前几分钟启动；
 - 报告发送后多少秒退出；
 - 登录时自动启动 MaaNotify。
@@ -262,6 +373,7 @@ MaaNotify 通过系统文件选择框获得 MAA Data 目录的访问权限，再
 - Mac 在启动时间点睡眠时不会执行；
 - 合盖、低电量或系统电源策略可能阻止唤醒；
 - 自动退出优先使用 AppleScript，失败时用 `SIGTERM` 兜底；
+- 自动重启只在空闲时执行，并会先等 `auto_restart_delay_seconds`（默认 120 秒）；
 - MAA 长期常驻时，自动退出后下次任务再启动，也会触发 MAA 启动时的更新检查。
 
 睡眠唤醒尚未实现，已放入 [TODO](#todo)。
@@ -351,6 +463,7 @@ tail -30 "$HOME/Library/Application Support/MaaNotify/menuapp/launchd.err.log"
 | 部分 | 技术 |
 |---|---|
 | 菜单栏 App | Swift + AppKit + SwiftUI |
+| 自动更新 | Sparkle 2.10.1（vendored，EdDSA 签名） |
 | 日志解析 / 状态机 / 通知 | Python 3.9+ 标准库 |
 | 后台运行 | LaunchAgent |
 | 构建 | `swiftc`，不需要 Xcode 工程 |
@@ -361,7 +474,7 @@ tail -30 "$HOME/Library/Application Support/MaaNotify/menuapp/launchd.err.log"
 ```text
 maa-notify/
 ├── maa_notify.py                 # 解析、状态机、通知、CLI
-├── VERSION                       # 版本号，当前 1.2.0
+├── VERSION                       # 版本号，当前 1.3.0
 ├── config.example.json
 ├── install_menuapp.sh            # ZIP 安装脚本
 ├── 安装.command                   # DMG 双击安装入口
@@ -374,10 +487,15 @@ maa-notify/
 ├── menuapp/
 │   ├── MaaNotifyMenu.swift       # 主进程、菜单栏、镜像、守护
 │   ├── MenuPanelView.swift       # 自定义状态面板
-│   ├── SettingsView.swift        # 设置窗口
+│   ├── SettingsView.swift        # 设置窗口（MAA / 终末地 Tab + 通用设置）
+│   ├── PlayCoverLauncher.swift   # 预启动 / 关闭 PlayCover 游戏的小工具
 │   ├── Info.plist
+│   ├── vendor/Sparkle.framework  # 自动更新框架（随 App 分发）
 │   ├── build.sh                  # 编译 App
-│   └── package.sh                # 生成 zip + dmg
+│   └── package.sh                # 生成 zip + dmg + Sparkle 更新包
+├── scripts/
+│   ├── generate-sparkle-key.swift  # 一次性生成 EdDSA 密钥
+│   └── make-appcast.sh             # 生成并签名 appcast.xml
 ├── tests/
 │   ├── test_maa_notify.py
 │   ├── test_maaend.py            # 终末地配置 / 日志解析
@@ -387,9 +505,12 @@ maa-notify/
 │   ├── endfield-compat-plan.md   # 兼容方案与进度
 │   ├── maaend-app-update.md      # MaaEnd 自动更新说明
 │   ├── maaend-log-notes.md       # MaaEnd 日志采样笔记
+│   ├── maaend-schedule-pitfall.md      # 定时同步踩坑
 │   ├── maaend-upstream-workarounds.md  # 上游问题与临时兜底
 │   ├── maaend-verify.md          # 终末地验证清单
+│   ├── settings-tabs-plan.md     # 设置窗口改版方案
 │   └── images/readme-hero.webp
+├── AGENTS.md                     # 给新会话/协作者的项目地图与约定
 ├── README.md
 ├── CONTRIBUTING.md
 └── LICENSE
@@ -433,12 +554,13 @@ open build/MaaNotify.app
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 ```
 
-当前 103 个测试，覆盖：
+当前 132 个测试，覆盖：
 
 - 同名刷理智任务映射；
 - 重试、失败、取消、超时；
 - 资源更新不触发运行开始；
 - MAA 版本 / 资源更新提醒与去重；
+- 更新后重启 MAA（dry-run、退出失败中止、SIGTERM 兜底、空闲等待）；
 - 自动启动时间窗与自动退出状态；
 - 多消息机器人 payload；
 - 定时数组；
@@ -448,9 +570,10 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 - 多项目运行时与状态隔离；
 - PlayCover 关游戏兜底（仅在上游任务报告完成后触发）；
 - 定时同步到 MaaEnd（策略创建/更新、运行中退出重开、保留其他策略）；
+- direct 模式直接触发（只触发一次、已处理/锁屏跳过、状态持久化）；
 - MaaEnd 自动更新（版本比较、缓存扫描、dry-run 不落盘）；
 - 手动运行（`policy.notify_manual_runs`，支持任意实例，过滤 `MXU_` 内部任务）；
-- 真实日志回放（本机不存在时跳过）。
+- 真实日志回放（本机不存在或日志已轮转时跳过）。
 
 ## 打包
 
@@ -461,13 +584,15 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 产物：
 
 ```text
-dist/MaaNotify-1.2.0.zip
-dist/MaaNotify-1.2.0.zip.sha256
-dist/MaaNotify-1.2.0.dmg
-dist/MaaNotify-1.2.0.dmg.sha256
+dist/MaaNotify-1.3.0.zip              # 完整安装包（zip 安装脚本）
+dist/MaaNotify-1.3.0.zip.sha256
+dist/MaaNotify-1.3.0.dmg              # 双击安装
+dist/MaaNotify-1.3.0.dmg.sha256
+dist/MaaNotify-1.3.0-sparkle.zip      # Sparkle 更新包（只含 .app）
+dist/MaaNotify-1.3.0-sparkle.zip.sha256
 ```
 
-两种包内容一致：
+zip / dmg 是给人手动安装的完整包；`-sparkle.zip` 只给自动更新用：
 
 - 预构建 `MaaNotify.app`
 - `maa_notify.py`
@@ -568,16 +693,20 @@ PR
 
 ```bash
 cat VERSION
-# 1.2.0
+# 1.3.0
 ```
 
 PR 合并到 `main` 后，`.github/workflows/release.yml` 会：
 
 1. 检查该版本是否已发布；
 2. 运行测试；
-3. 构建 zip 和 dmg；
+3. 构建 zip、dmg 和 Sparkle 更新包；
 4. 校验 dmg；
-5. 创建 `v$(cat VERSION)` 标签和 GitHub Release。
+5. 用 `SPARKLE_ED_PRIVATE_KEY` 生成签名后的 `appcast.xml`；
+6. 创建 `v$(cat VERSION)` 标签和 GitHub Release，上传上述产物。
+
+自动更新要求每次发版都递增 `VERSION`（`CFBundleVersion` 由它计算：
+`1.3.0 → 10300`）。
 
 ## TODO
 

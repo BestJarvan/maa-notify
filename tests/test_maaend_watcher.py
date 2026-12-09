@@ -372,6 +372,144 @@ class TestMaaEndWatcher(MaaEndWatcherFixture):
         self.assertEqual(report["tasks"][0]["reason"], "图像识别超时")
 
 
+class TestCloseGame(MaaEndWatcherFixture):
+    def test_native_terminate_uses_helper(self):
+        watcher = self.make_watcher()
+        with mock.patch.object(mn.subprocess, "run") as run:
+            run.return_value = SimpleNamespace(
+                returncode=0, stdout="terminated: com.hypergryph.endfield", stderr=""
+            )
+            self.assertTrue(mn.terminate_playcover_game(watcher.cfg))
+            args = run.call_args[0][0]
+        self.assertEqual(args[1], "--terminate")
+        self.assertIn("com.hypergryph.endfield", args)
+
+    def test_stopped_with_progress_is_partial(self):
+        run = SimpleNamespace(
+            stopped=True,
+            interrupted_reason="",
+            connection_failed=False,
+            timed_out=False,
+            tasks=[
+                SimpleNamespace(expected=True, state="completed", optional=False),
+                SimpleNamespace(expected=True, state="pending", optional=False),
+                SimpleNamespace(expected=True, state="error", optional=False),
+            ],
+        )
+        self.assertEqual(mn.Run.classify(run), "partial")
+
+    def test_stopped_without_progress_is_cancelled(self):
+        run = SimpleNamespace(
+            stopped=True,
+            interrupted_reason="",
+            connection_failed=False,
+            timed_out=False,
+            tasks=[SimpleNamespace(expected=True, state="pending", optional=False)],
+        )
+        self.assertEqual(mn.Run.classify(run), "cancelled")
+
+
+class TestDirectTrigger(MaaEndWatcherFixture):
+    def prepare(self):
+        watcher = self.make_watcher()
+        watcher.dry_run = False
+        watcher.cfg["maaend"]["start_mode"] = "direct"
+        slot = (datetime.now() - timedelta(seconds=75)).replace(second=0, microsecond=0)
+        watcher.schedule = [(slot.hour, slot.minute)]
+        watcher.active = None
+        watcher.pending_start = None
+        watcher.last_trigger = None
+        watcher.pretask_started_at = None
+        watcher.direct_triggered = set()
+        watcher.direct_blocked = set()
+        watcher._test_slot_key = slot.strftime("%Y-%m-%dT%H:%M")
+        screen_patch = mock.patch.object(
+            mn, "screen_state", return_value={"locked": False}
+        )
+        screen_patch.start()
+        self.addCleanup(screen_patch.stop)
+        calls = []
+        watcher._direct_launch = lambda: calls.append(True) or True
+        return watcher, calls
+
+    def test_triggers_once_when_no_scheduler_signal(self):
+        watcher, calls = self.prepare()
+        now = datetime.now()
+        watcher._check_direct_trigger(now)
+        watcher._check_direct_trigger(now + timedelta(seconds=5))
+        self.assertEqual(calls, [True])
+
+    def test_skips_when_scheduler_already_triggered(self):
+        watcher, calls = self.prepare()
+        watcher.last_trigger = datetime.now() - timedelta(seconds=10)
+        watcher._check_direct_trigger(datetime.now())
+        self.assertEqual(calls, [])
+
+    def test_skips_when_pretask_running(self):
+        watcher, calls = self.prepare()
+        watcher.pretask_started_at = datetime.now() - timedelta(seconds=20)
+        watcher._check_direct_trigger(datetime.now())
+        self.assertEqual(calls, [])
+
+    def test_skips_when_run_active(self):
+        watcher, calls = self.prepare()
+        watcher.active = SimpleNamespace(slot_key="x")
+        watcher._check_direct_trigger(datetime.now())
+        self.assertEqual(calls, [])
+
+    def test_skips_when_slot_already_handled(self):
+        watcher, calls = self.prepare()
+        watcher.state.setdefault("handled_slots", {})[watcher._test_slot_key] = "sent"
+        watcher._check_direct_trigger(datetime.now())
+        self.assertEqual(calls, [])
+
+    def test_triggered_key_is_persisted(self):
+        watcher, calls = self.prepare()
+        watcher._check_direct_trigger(datetime.now())
+        self.assertEqual(calls, [True])
+        self.assertIn(watcher._test_slot_key, watcher.state["direct_triggered"])
+
+    def test_skips_when_screen_locked(self):
+        watcher, calls = self.prepare()
+        with mock.patch.object(mn, "screen_state", return_value={"locked": True}):
+            watcher._check_direct_trigger(datetime.now())
+        self.assertEqual(calls, [])
+        self.assertNotIn(watcher._test_slot_key, watcher.direct_triggered)
+
+    def test_direct_launch_arguments(self):
+        watcher = self.make_watcher()
+        watcher.cfg["maaend"]["prelaunch_game"] = False
+        watcher._maa_running = lambda: False
+        with mock.patch.object(mn.subprocess, "run") as run:
+            run.return_value = SimpleNamespace(returncode=0)
+            self.assertTrue(watcher._direct_launch())
+            args = run.call_args[0][0]
+        self.assertIn("--autostart", args)
+        self.assertIn("-i", args)
+        self.assertIn("全套日常", args)
+        self.assertIn("-q", args)
+
+
+class TestRetryAfterSlot(MaaEndWatcherFixture):
+    def test_retry_runs_once_and_activates(self):
+        watcher = self.make_watcher()
+        watcher.dry_run = False
+        slot = (datetime.now() - timedelta(seconds=10)).replace(
+            second=0, microsecond=0
+        )
+        watcher.schedule = [(slot.hour, slot.minute)]
+        watcher.active = None
+        calls = []
+        watcher._activate_target = lambda: calls.append("activate")
+        with mock.patch.object(
+            mn, "wake_display", side_effect=lambda: calls.append("wake") or True
+        ):
+            watcher._retry_after_slot(slot + timedelta(seconds=10))
+            watcher._retry_after_slot(slot + timedelta(seconds=20))
+        self.assertEqual(calls.count("activate"), 1)
+        self.assertEqual(calls.count("wake"), 1)
+
+
 class TestPrestartWake(MaaEndWatcherFixture):
     def test_wakes_before_slot_once(self):
         watcher = self.make_watcher()

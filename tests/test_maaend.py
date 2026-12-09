@@ -196,6 +196,13 @@ class TestMaaEndAppLog(unittest.TestCase):
         self.assertEqual(event.data["instance"], "全套日常")
         self.assertIn("请先连接设备", event.data["reason"])
 
+    def test_pretask_started(self):
+        event = mn.parse_maaend_app_line(
+            "2026-12-07 21:18:03 INFO  [Task] 实例 配置 1: 执行预任务: agent/go-service"
+        )
+        self.assertEqual(event.kind, "pretask_started")
+        self.assertEqual(event.data["source"], "agent/go-service")
+
     def test_run_done_and_stopped(self):
         done = mn.parse_maaend_app_line(
             "2026-12-02 22:45:18 DEBUG [App] 收到 state-changed，已刷新运行时状态, kind: tasks-completed"

@@ -116,18 +116,53 @@ jobs:
           test -f "dist/MaaNotify-$VERSION.dmg"
           test -f "dist/MaaNotify-$VERSION.zip.sha256"
           test -f "dist/MaaNotify-$VERSION.dmg.sha256"
+          test -f "dist/MaaNotify-$VERSION-sparkle.zip"
           hdiutil verify "dist/MaaNotify-$VERSION.dmg"
           echo "构建产物校验通过，版本：$VERSION"
+
+      - name: 生成 Sparkle 自动更新
+        id: sparkle
+        env:
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          VERSION="$(cat VERSION)"
+          if [ -z "$SPARKLE_ED_PRIVATE_KEY" ]; then
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::未配置 SPARKLE_ED_PRIVATE_KEY，本次不发布自动更新（用户需手动下载）"
+            exit 0
+          fi
+          echo "enabled=true" >> "$GITHUB_OUTPUT"
+          echo "下载 Sparkle 2.10.1 工具……"
+          mkdir -p "$RUNNER_TEMP/sparkle"
+          curl -fsSL -o "$RUNNER_TEMP/sparkle.tar.xz" \
+            "https://github.com/sparkle-project/Sparkle/releases/download/2.10.1/Sparkle-2.10.1.tar.xz"
+          tar -xJf "$RUNNER_TEMP/sparkle.tar.xz" -C "$RUNNER_TEMP/sparkle"
+          printf '%s' "$SPARKLE_ED_PRIVATE_KEY" > "$RUNNER_TEMP/sparkle.key"
+          chmod 600 "$RUNNER_TEMP/sparkle.key"
+          SPARKLE_BIN="$RUNNER_TEMP/sparkle/bin" \
+          SPARKLE_KEY_FILE="$RUNNER_TEMP/sparkle.key" \
+            ./scripts/make-appcast.sh "$VERSION"
+          test -f dist/appcast.xml
+          echo "自动更新产物已生成。"
 
       - name: 创建 GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          ASSETS=(
+            "dist/MaaNotify-$VERSION.zip"
+            "dist/MaaNotify-$VERSION.zip.sha256"
+            "dist/MaaNotify-$VERSION.dmg"
+            "dist/MaaNotify-$VERSION.dmg.sha256"
+          )
+          if [ -f dist/appcast.xml ]; then
+            ASSETS+=(
+              "dist/MaaNotify-$VERSION-sparkle.zip"
+              "dist/appcast.xml"
+            )
+          fi
           gh release create "v$VERSION" \
-            "dist/MaaNotify-$VERSION.zip" \
-            "dist/MaaNotify-$VERSION.zip.sha256" \
-            "dist/MaaNotify-$VERSION.dmg" \
-            "dist/MaaNotify-$VERSION.dmg.sha256" \
+            "${ASSETS[@]}" \
             --title "MaaNotify $VERSION" \
             --target "$GITHUB_SHA" \
             --generate-notes

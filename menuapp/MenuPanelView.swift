@@ -28,6 +28,7 @@ struct MenuPanelInfo {
     let status: MenuPanelStatus
     let scope: String
     let projects: [MenuPanelProject]
+    let maaEnabled: Bool
     let error: String?
 }
 
@@ -35,6 +36,8 @@ struct MenuPanelView: View {
     let info: MenuPanelInfo
     let onSettings: () -> Void
     let onOpenLog: () -> Void
+    let onRestartMAA: () -> Void
+    let onCheckUpdates: () -> Void
     let onQuit: () -> Void
 
     private let panelWidth: CGFloat = 348
@@ -52,7 +55,17 @@ struct MenuPanelView: View {
             }
             .padding(.horizontal, 18)
             .padding(.top, 16)
-            .padding(.bottom, 13)
+            .padding(.bottom, 10)
+
+            Button(action: onCheckUpdates) {
+                Label("检查更新", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 12.5, weight: .medium))
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .padding(.horizontal, 18)
+            .padding(.bottom, 12)
 
             ForEach(info.projects.indices, id: \.self) { index in
                 let project = info.projects[index]
@@ -87,6 +100,9 @@ struct MenuPanelView: View {
 
             MenuPanelRow(title: "设置…", action: onSettings)
             MenuPanelRow(title: "打开日志", action: onOpenLog)
+            if info.maaEnabled {
+                MenuPanelRow(title: "重启 MAA", action: onRestartMAA)
+            }
 
             Divider()
                 .overlay(Color.white.opacity(0.12))
