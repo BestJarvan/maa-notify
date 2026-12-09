@@ -365,6 +365,7 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 | 文档 | 内容 |
 |---|---|
 | `README.md` | 用户手册、功能、配置、FAQ、发布流程 |
+| `CHANGELOG.md` | 版本历史、升级说明、版本号规则 |
 | `CONTRIBUTING.md` | 单人维护 / PR 规则 |
 | `docs/endfield-compat-plan.md` | 终末地兼容方案与进度 |
 | `docs/maaend-app-update.md` | MaaEnd DMG 自动更新原理与命令 |
@@ -388,7 +389,9 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 - GitHub Actions：`pr-review.yml` 做语法/安全/构建检查，`release.yml` 在 main
   构建 Release；
 - 纯文档 PR 会跳过构建；版本已发布时 release 会跳过；
-- 发布前确认没有把 `config.json`、Webhook、个人路径带进包。
+- 发布前确认没有把 `config.json`、Webhook、个人路径带进包；
+- 版本规则见 `CHANGELOG.md`：小功能/修复升最后一位，新增兼容/较大功能升中间位，
+  第一位除非维护者明确要求否则不动；
 
 ## 14. 新会话开工清单
 
