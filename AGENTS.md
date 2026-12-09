@@ -23,7 +23,7 @@ MaaEnd（终末地 / MXU）的无人值守运行：
 
 - 语言：Python 3.9+（只用标准库）+ Swift 5 / SwiftUI（无 Xcode 工程）
 - 平台：macOS 13+
-- 当前版本：`VERSION` = 1.2.2（2026-12-09 发布，含 Sparkle 自动更新）
+- 当前版本：`VERSION` = 1.2.3（2026-12-09 发布，含 Sparkle 自动更新）
 
 ## 2. 快速命令
 
@@ -106,6 +106,7 @@ MAA 运行在 App Sandbox 容器里，launchd 下的 Python 直接读容器会�
 | `menuapp/SettingsView.swift` | `SettingsModel` + 设置窗口（MAA / 终末地 Tab + 通用设置 sheet） |
 | `menuapp/MenuPanelView.swift` | 菜单栏下拉面板（状态、上次结果、定时、重启/设置/日志/退出） |
 | `menuapp/PlayCoverLauncher.swift` | 预启动 / 结束 PlayCover 游戏的小命令行工具 |
+| `menuapp/AppIcon.icns` | 应用图标（M + 通知点，由 `docs/images/maa-notify-icon.svg/png` 导出） |
 | `menuapp/vendor/Sparkle.framework` | Sparkle 2.10.1，自动更新框架（2.9 MB，随 App 嵌入） |
 | `scripts/generate-sparkle-key.swift` | 一次性生成 EdDSA 更新签名密钥 |
 | `scripts/make-appcast.sh` | 用 Sparkle 工具生成/签名 `appcast.xml` |
@@ -158,8 +159,9 @@ MAA 运行在 App Sandbox 容器里，launchd 下的 Python 直接读容器会�
    `MirrorEngine.start()` 先同步一次，再 `startWatcher()`；
 5. watcher 退出会被自动重启（`scheduleWatcherRestart`），除非 App 正在退出；
 6. `SPUStandardUpdaterController` 启动 Sparkle；`MaaUpdaterDelegate` 在下载完成后
-   立即安装（常驻 App 不能等用户退出）；左键面板按钮、右键菜单项、设置窗口
-   和「通用设置 → 软件更新」都调用 `checkForUpdates(nil)`；
+   立即安装（常驻 App 不能等用户退出）；左键面板「设置…」下方的
+   「检查更新…」、右键菜单项、设置窗口和「通用设置 → 软件更新」都调用
+   `checkForUpdates(nil)`；
 7. 状态栏图标按 `status.json` / 错误 / 进程状态变色。
 
 ### 5.2 一次运行的判定
@@ -300,13 +302,14 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 - Swift 没有单元测试，靠 `build.sh` 编译 + 手动冒烟；编译后至少验证设置窗口和
   菜单面板能打开。
 
-## 10. 1.2.2 发布内容（2026-12-09）
+## 10. 1.2.3 发布内容（2026-12-09）
 
 本次发布包含：
 
 - **Sparkle 自动更新**：`vendor/Sparkle.framework`、Info.plist 更新配置、
   `MaaUpdaterDelegate` 立即安装、构建/打包/CI appcast、`scripts/make-appcast.sh`；
-- **检查更新入口**：左键面板按钮、右键菜单项、设置窗口与通用设置；
+- **检查更新入口**：左键面板「检查更新…」条目（位于「设置…」下方）、右键菜单项、设置窗口与通用设置；
+- **应用图标 / 主图**：`menuapp/AppIcon.icns` + `docs/images/maa-notify-icon.*`；
 - **更新后重启 MAA**：仅保留自动能力（`restart_maa`/watcher `pending_restart_*`）；
   默认关闭，空闲 + 延迟执行，不提供手动按钮；
 - **终末地 direct 模式修复**：`direct_triggered`/`game_prelaunched` 持久化，
@@ -315,7 +318,7 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 
 发布状态：
 
-- `VERSION` 已升到 1.2.2（`CFBundleVersion` 10202）；
+- `VERSION` 已升到 1.2.3（`CFBundleVersion` 10203）；
 - `SPARKLE_ED_PRIVATE_KEY` 已配置为仓库级 GitHub Secret（2026-12-09）；
 - 线上验证：推送 main 后 CI 生成 zip/dmg/sparkle zip + `appcast.xml`；
 - **1.2.0 及更早用户必须手动安装一次 1.2.1+** 才能进入自动更新链；

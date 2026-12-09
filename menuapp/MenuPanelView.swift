@@ -55,16 +55,6 @@ struct MenuPanelView: View {
             .padding(.top, 16)
             .padding(.bottom, 10)
 
-            Button(action: onCheckUpdates) {
-                Label("检查更新", systemImage: "arrow.triangle.2.circlepath")
-                    .font(.system(size: 12.5, weight: .medium))
-                    .frame(maxWidth: .infinity)
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .padding(.horizontal, 18)
-            .padding(.bottom, 12)
-
             ForEach(info.projects.indices, id: \.self) { index in
                 let project = info.projects[index]
                 VStack(alignment: .leading, spacing: 3) {
@@ -97,6 +87,7 @@ struct MenuPanelView: View {
                 .padding(.vertical, 10)
 
             MenuPanelRow(title: "设置…", action: onSettings)
+            MenuPanelRow(title: "检查更新…", action: onCheckUpdates)
             MenuPanelRow(title: "打开日志", action: onOpenLog)
 
             Divider()

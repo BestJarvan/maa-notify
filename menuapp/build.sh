@@ -42,6 +42,7 @@ swiftc -O -swift-version 5 -framework AppKit \
 # 把 Python 运行时放进 App 包，Sparkle 更新 App 时一并更新。
 cp "$SRC/../maa_notify.py" "$APP/Contents/Resources/maa_notify.py"
 chmod +x "$APP/Contents/Resources/maa_notify.py"
+cp "$SRC/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 
 # Sparkle 是版本化 framework，必须用 ditto 保留符号链接。
 ditto "$SPARKLE" "$APP/Contents/Frameworks/Sparkle.framework"

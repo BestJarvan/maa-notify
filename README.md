@@ -2,6 +2,8 @@
 
 <img src="docs/images/readme-hero.webp" alt="MaaNotify 菜单栏界面预览" width="100%">
 
+<img src="docs/images/maa-notify-icon.png" width="88" alt="MaaNotify 图标">
+
 # MaaNotify
 
 **人不在电脑前，也能知道 MAA 任务跑得怎么样。**<br>
@@ -9,7 +11,7 @@
 
 <p>
   <img alt="macOS" src="https://img.shields.io/badge/macOS-13%2B-111111?logo=apple&logoColor=white">
-  <img alt="版本" src="https://img.shields.io/badge/版本-1.2.2-2ea44f">
+  <img alt="版本" src="https://img.shields.io/badge/版本-1.2.3-2ea44f">
   <img alt="License" src="https://img.shields.io/badge/License-MIT-blue">
   <a href="https://github.com/BestJarvan/maa-notify/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/BestJarvan/maa-notify?label=release"></a>
   <a href="https://github.com/BestJarvan/maa-notify/actions/workflows/pr-review.yml"><img alt="PR 审核" src="https://github.com/BestJarvan/maa-notify/actions/workflows/pr-review.yml/badge.svg?branch=main"></a>
@@ -81,7 +83,7 @@ MaaNotify 补的是这一段：
 
 ### 方式一：DMG（推荐）
 
-1. 打开 [Releases](https://github.com/BestJarvan/maa-notify/releases/latest)，下载 `MaaNotify-1.2.2.dmg`
+1. 打开 [Releases](https://github.com/BestJarvan/maa-notify/releases/latest)，下载 `MaaNotify-1.2.3.dmg`
 2. 双击挂载 DMG
 3. 双击 `安装.command`
 4. 按提示完成安装，菜单栏会出现 MaaNotify 图标
@@ -90,10 +92,10 @@ MaaNotify 补的是这一段：
 
 ### 方式二：ZIP
 
-下载 `MaaNotify-1.2.2.zip`，解压后运行：
+下载 `MaaNotify-1.2.3.zip`，解压后运行：
 
 ```bash
-cd MaaNotify-1.2.2
+cd MaaNotify-1.2.3
 ./install_menuapp.sh
 ```
 
@@ -174,7 +176,7 @@ MaaNotify 不提供手动「重启 MAA」按钮；需要手动重启时，直接
 MaaNotify 内置 [Sparkle](https://sparkle-project.org/)（和 MAA 用的同一套更新框架），
 默认每天检查一次新版本，发现后自动下载、安装并重启，不需要手动下载 DMG。
 
-- 左键菜单栏图标 → 面板顶部「检查更新」按钮；
+- 左键菜单栏图标 → 面板「设置…」下方的「检查更新…」；
 - 右键菜单栏图标 →「检查更新…」；
 - 设置窗口右上角「检查更新」按钮，或 通用设置 →「软件更新」；
 - 更新只替换 `MaaNotify.app`，配置、书签、`state.json`、历史记录都在
@@ -240,7 +242,7 @@ swift scripts/generate-sparkle-key.swift
 ```bash
 SPARKLE_BIN=/path/to/Sparkle/bin \
 SPARKLE_KEY_FILE=/path/to/private-key \
-./scripts/make-appcast.sh 1.2.2
+./scripts/make-appcast.sh 1.2.3
 ```
 
 如果仓库没有配置 `SPARKLE_ED_PRIVATE_KEY`，发布仍会继续，但不会上传
@@ -470,7 +472,7 @@ tail -30 "$HOME/Library/Application Support/MaaNotify/menuapp/launchd.err.log"
 ```text
 maa-notify/
 ├── maa_notify.py                 # 解析、状态机、通知、CLI
-├── VERSION                       # 版本号，当前 1.2.2
+├── VERSION                       # 版本号，当前 1.2.3
 ├── config.example.json
 ├── install_menuapp.sh            # ZIP 安装脚本
 ├── 安装.command                   # DMG 双击安装入口
@@ -486,6 +488,7 @@ maa-notify/
 │   ├── SettingsView.swift        # 设置窗口（MAA / 终末地 Tab + 通用设置）
 │   ├── PlayCoverLauncher.swift   # 预启动 / 关闭 PlayCover 游戏的小工具
 │   ├── Info.plist
+│   ├── AppIcon.icns               # 应用图标（M + 通知点）
 │   ├── vendor/Sparkle.framework  # 自动更新框架（随 App 分发）
 │   ├── build.sh                  # 编译 App
 │   └── package.sh                # 生成 zip + dmg + Sparkle 更新包
@@ -580,12 +583,12 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 产物：
 
 ```text
-dist/MaaNotify-1.2.2.zip              # 完整安装包（zip 安装脚本）
-dist/MaaNotify-1.2.2.zip.sha256
-dist/MaaNotify-1.2.2.dmg              # 双击安装
-dist/MaaNotify-1.2.2.dmg.sha256
-dist/MaaNotify-1.2.2-sparkle.zip      # Sparkle 更新包（只含 .app）
-dist/MaaNotify-1.2.2-sparkle.zip.sha256
+dist/MaaNotify-1.2.3.zip              # 完整安装包（zip 安装脚本）
+dist/MaaNotify-1.2.3.zip.sha256
+dist/MaaNotify-1.2.3.dmg              # 双击安装
+dist/MaaNotify-1.2.3.dmg.sha256
+dist/MaaNotify-1.2.3-sparkle.zip      # Sparkle 更新包（只含 .app）
+dist/MaaNotify-1.2.3-sparkle.zip.sha256
 ```
 
 zip / dmg 是给人手动安装的完整包；`-sparkle.zip` 只给自动更新用：
@@ -689,7 +692,7 @@ PR
 
 ```bash
 cat VERSION
-# 1.2.2
+# 1.2.3
 ```
 
 PR 合并到 `main` 后，`.github/workflows/release.yml` 会：
@@ -702,7 +705,7 @@ PR 合并到 `main` 后，`.github/workflows/release.yml` 会：
 6. 创建 `v$(cat VERSION)` 标签和 GitHub Release，上传上述产物。
 
 自动更新要求每次发版都递增 `VERSION`（`CFBundleVersion` 由它计算：
-`1.2.2 → 10202`）。
+`1.2.3 → 10203`）。
 
 ## 更新日志
 
