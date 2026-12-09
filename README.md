@@ -9,7 +9,7 @@
 
 <p>
   <img alt="macOS" src="https://img.shields.io/badge/macOS-13%2B-111111?logo=apple&logoColor=white">
-  <img alt="版本" src="https://img.shields.io/badge/版本-1.2.1-2ea44f">
+  <img alt="版本" src="https://img.shields.io/badge/版本-1.2.2-2ea44f">
   <img alt="License" src="https://img.shields.io/badge/License-MIT-blue">
   <a href="https://github.com/BestJarvan/maa-notify/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/BestJarvan/maa-notify?label=release"></a>
   <a href="https://github.com/BestJarvan/maa-notify/actions/workflows/pr-review.yml"><img alt="PR 审核" src="https://github.com/BestJarvan/maa-notify/actions/workflows/pr-review.yml/badge.svg?branch=main"></a>
@@ -28,7 +28,7 @@
 ---
 
 > **只读 MAA 日志，不需要给 Python 开“完全磁盘访问权限”。**<br>
-> 只有你主动开启“自动启停 MAA”“更新后自动重启”，或手动点“重启 MAA”时，MaaNotify 才会操作 MAA。
+> 只有你主动开启“自动启停 MAA”或“更新后自动重启”时，MaaNotify 才会操作 MAA。
 
 ## 为什么需要 MaaNotify
 
@@ -67,7 +67,7 @@ MaaNotify 补的是这一段：
 | 终末地 | 监控 MaaEnd（MXU）运行，可与 MAA 单开或同时监控 |
 | 消息机器人 | 飞书 / Lark、通用 Webhook、Bark、钉钉、企业微信 |
 | 更新提醒 | MAA 版本变化、发现新资源版本时各推送一次 |
-| 更新后重启 MAA | 检测到新版本后可在空闲时自动重启 MAA；也可在菜单栏或命令行手动重启 |
+| 更新后重启 MAA | 检测到 MAA 新版本后，在空闲时自动重启 MAA（不提供手动按钮） |
 | 自动更新 | 内置 Sparkle：每天检查、自动下载并安装 MaaNotify 新版本，也可手动检查 |
 | MaaEnd 自动更新 | 发现 MXU 已下载的新版 DMG 时，空闲自动整包替换（可关闭） |
 | 消息可选 | 不填机器人也能监控，只是不发送通知 |
@@ -81,7 +81,7 @@ MaaNotify 补的是这一段：
 
 ### 方式一：DMG（推荐）
 
-1. 打开 [Releases](https://github.com/BestJarvan/maa-notify/releases/latest)，下载 `MaaNotify-1.2.1.dmg`
+1. 打开 [Releases](https://github.com/BestJarvan/maa-notify/releases/latest)，下载 `MaaNotify-1.2.2.dmg`
 2. 双击挂载 DMG
 3. 双击 `安装.command`
 4. 按提示完成安装，菜单栏会出现 MaaNotify 图标
@@ -90,10 +90,10 @@ MaaNotify 补的是这一段：
 
 ### 方式二：ZIP
 
-下载 `MaaNotify-1.2.1.zip`，解压后运行：
+下载 `MaaNotify-1.2.2.zip`，解压后运行：
 
 ```bash
-cd MaaNotify-1.2.1
+cd MaaNotify-1.2.2
 ./install_menuapp.sh
 ```
 
@@ -165,11 +165,7 @@ MAA 用 Sparkle 下载更新，**新版本要等 MAA 重启后才会生效**。M
 - 如果 MAA 已经退出，不会为了更新专门启动它，下次启动时 Sparkle 会自行安装；
 - 重启结果写入 `state.json` 的 `last_maa_restart`，可在日志里看到。
 
-不想自动重启时，也可以在菜单栏面板点「重启 MAA」，或执行：
-
-```bash
-python3 maa_notify.py --config config.json restart-maa --json
-```
+MaaNotify 不提供手动「重启 MAA」按钮；需要手动重启时，直接退出并重新打开 MAA 即可。
 
 > 更新提醒卡片里会写明「需要重启 MAA」，并提示当前是否已开启自动重启。
 
@@ -244,7 +240,7 @@ swift scripts/generate-sparkle-key.swift
 ```bash
 SPARKLE_BIN=/path/to/Sparkle/bin \
 SPARKLE_KEY_FILE=/path/to/private-key \
-./scripts/make-appcast.sh 1.2.1
+./scripts/make-appcast.sh 1.2.2
 ```
 
 如果仓库没有配置 `SPARKLE_ED_PRIVATE_KEY`，发布仍会继续，但不会上传
@@ -474,7 +470,7 @@ tail -30 "$HOME/Library/Application Support/MaaNotify/menuapp/launchd.err.log"
 ```text
 maa-notify/
 ├── maa_notify.py                 # 解析、状态机、通知、CLI
-├── VERSION                       # 版本号，当前 1.2.1
+├── VERSION                       # 版本号，当前 1.2.2
 ├── config.example.json
 ├── install_menuapp.sh            # ZIP 安装脚本
 ├── 安装.command                   # DMG 双击安装入口
@@ -584,12 +580,12 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 产物：
 
 ```text
-dist/MaaNotify-1.2.1.zip              # 完整安装包（zip 安装脚本）
-dist/MaaNotify-1.2.1.zip.sha256
-dist/MaaNotify-1.2.1.dmg              # 双击安装
-dist/MaaNotify-1.2.1.dmg.sha256
-dist/MaaNotify-1.2.1-sparkle.zip      # Sparkle 更新包（只含 .app）
-dist/MaaNotify-1.2.1-sparkle.zip.sha256
+dist/MaaNotify-1.2.2.zip              # 完整安装包（zip 安装脚本）
+dist/MaaNotify-1.2.2.zip.sha256
+dist/MaaNotify-1.2.2.dmg              # 双击安装
+dist/MaaNotify-1.2.2.dmg.sha256
+dist/MaaNotify-1.2.2-sparkle.zip      # Sparkle 更新包（只含 .app）
+dist/MaaNotify-1.2.2-sparkle.zip.sha256
 ```
 
 zip / dmg 是给人手动安装的完整包；`-sparkle.zip` 只给自动更新用：
@@ -693,7 +689,7 @@ PR
 
 ```bash
 cat VERSION
-# 1.2.1
+# 1.2.2
 ```
 
 PR 合并到 `main` 后，`.github/workflows/release.yml` 会：
@@ -706,7 +702,7 @@ PR 合并到 `main` 后，`.github/workflows/release.yml` 会：
 6. 创建 `v$(cat VERSION)` 标签和 GitHub Release，上传上述产物。
 
 自动更新要求每次发版都递增 `VERSION`（`CFBundleVersion` 由它计算：
-`1.2.1 → 10201`）。
+`1.2.2 → 10202`）。
 
 ## 更新日志
 

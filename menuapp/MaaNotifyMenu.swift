@@ -1094,7 +1094,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 },
                 startMAA: { [weak self] in self?.startMAA() },
                 quitMAA: { [weak self] in self?.quitMAA() },
-                restartMAA: { [weak self] in self?.restartMAA() },
                 checkForUpdates: { [weak self] in self?.checkForUpdates() },
                 openAdvanced: {
                     NSWorkspace.shared.open(kBaseConfig)
@@ -1475,58 +1474,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// 退出并重新打开 MAA：MAA 用 Sparkle 更新，重启后才会应用已下载的新版本。
-    private func restartMAA() {
-        settingsModel?.status = "正在重启 MAA…"
-        let quit = Process()
-        quit.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        quit.arguments = ["-e", "tell application id \"com.hguandl.MeoAsstMac\" to quit"]
-        do {
-            try quit.run()
-            quit.waitUntilExit()
-        } catch {
-            settingsModel?.status = "退出 MAA 失败：\(error.localizedDescription)"
-        }
-        openMAAWhenQuit(deadline: Date().addingTimeInterval(15))
-    }
-
-    private func openMAAWhenQuit(deadline: Date) {
-        guard maaIsRunning(), Date() < deadline else {
-            openMAA()
-            return
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            self?.openMAAWhenQuit(deadline: deadline)
-        }
-    }
-
-    private func openMAA() {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        process.arguments = ["-a", kMaaAppPath]
-        do {
-            try process.run()
-            settingsModel?.status = "已重启 MAA。"
-        } catch {
-            settingsModel?.status = "启动 MAA 失败：\(error.localizedDescription)"
-        }
-    }
-
-    private func maaIsRunning() -> Bool {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        process.arguments = ["-f", kMaaAppPath]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        do {
-            try process.run()
-            process.waitUntilExit()
-            return process.terminationStatus == 0
-        } catch {
-            return false
-        }
-    }
-
     private func readMaaScheduleList() -> [String] {
         let prefs = kFeedDir.appendingPathComponent("prefs.plist")
         if let data = try? Data(contentsOf: prefs),
@@ -1639,7 +1586,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             status: panelStatus,
             scope: scope,
             projects: rows,
-            maaEnabled: projects.contains("maa"),
             error: error.isEmpty ? nil : String(error.prefix(100))
         )
     }
@@ -1731,10 +1677,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onOpenLog: { [weak self] in
                 self?.closeMenuPanel()
                 NSWorkspace.shared.open(kWatcherLog)
-            },
-            onRestartMAA: { [weak self] in
-                self?.closeMenuPanel()
-                self?.restartMAA()
             },
             onCheckUpdates: { [weak self] in
                 self?.checkForUpdates()

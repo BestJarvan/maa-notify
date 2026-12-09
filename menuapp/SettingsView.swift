@@ -129,7 +129,6 @@ struct SettingsActions {
     let refreshSchedule: () -> Void
     let startMAA: () -> Void
     let quitMAA: () -> Void
-    let restartMAA: () -> Void
     let checkForUpdates: () -> Void
     let openAdvanced: () -> Void
     let close: () -> Void
@@ -358,8 +357,6 @@ struct SettingsView: View {
                 Spacer()
                 Button("启动 MAA") { actions.startMAA() }
                 Button("退出 MAA") { actions.quitMAA() }
-                Button("重启 MAA") { actions.restartMAA() }
-                    .help("退出并重新打开 MAA；若已有下载好的更新，会在此期间安装")
             }
             Text("默认 \(kDefaultMaaDataPath)，可直接修改路径后点“应用目录”。第一次授权仍需在系统选择框里确认。")
                 .font(.caption2)

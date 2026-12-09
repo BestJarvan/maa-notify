@@ -3136,7 +3136,7 @@ def update_to_text(update: UpdateEvent, cfg: Optional[Dict[str, Any]] = None) ->
         lines.append(
             "处理：空闲时会自动重启 MAA。"
             if auto_restart_maa_enabled(cfg)
-            else "处理：可运行 maa-notify restart-maa，或点菜单栏「重启 MAA」。"
+            else "处理：可在 MaaNotify 设置里开启「更新后自动重启 MAA」。"
         )
     lines.append("日志：%s" % update.source)
     return "\n".join(lines)
@@ -3173,7 +3173,7 @@ def build_update_payload(update: UpdateEvent, cfg: Dict[str, Any]) -> Dict[str, 
             else:
                 content += (
                     "\n\n**重启**：需要重启 MAA 才能应用更新；"
-                    "可在设置里开启自动重启，或运行「maa-notify restart-maa」。"
+                    "可在设置里开启「更新后自动重启 MAA」。"
                 )
         if keyword and keyword not in content and keyword not in title:
             content += "\n\n" + keyword

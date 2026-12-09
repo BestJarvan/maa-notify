@@ -410,7 +410,7 @@ class TestUpdateRestartWiring(unittest.TestCase):
         payload = mn.build_update_payload(self.app_update(), cfg)
         content = payload["card"]["elements"][0]["text"]["content"]
         self.assertIn("需要重启 MAA", content)
-        self.assertIn("restart-maa", content)
+        self.assertIn("自动重启", content)
         cfg["policy"]["auto_restart_maa_on_update"] = True
         payload = mn.build_update_payload(self.app_update(), cfg)
         content = payload["card"]["elements"][0]["text"]["content"]

@@ -23,7 +23,7 @@ MaaEnd（终末地 / MXU）的无人值守运行：
 
 - 语言：Python 3.9+（只用标准库）+ Swift 5 / SwiftUI（无 Xcode 工程）
 - 平台：macOS 13+
-- 当前版本：`VERSION` = 1.2.1（2026-12-09 发布，含 Sparkle 自动更新）
+- 当前版本：`VERSION` = 1.2.2（2026-12-09 发布，含 Sparkle 自动更新）
 
 ## 2. 快速命令
 
@@ -190,7 +190,7 @@ gui.log「发现新版本：vX」
 - 自动重启默认关闭（`auto_restart_maa_on_update: false`），设置窗口可开；
 - 已开启 `auto_quit_maa` 时不额外重启：退出后的下次启动就会应用更新，避免
   “刚自动退出又被重启”打架；
-- 手动入口：菜单面板「重启 MAA」、设置 MAA Tab「重启 MAA」、CLI `restart-maa`。
+- 不提供手动「重启 MAA」按钮；只保留自动能力，CLI `restart-maa` 仅作内部排查。
 
 ## 6. 配置
 
@@ -300,31 +300,31 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 - Swift 没有单元测试，靠 `build.sh` 编译 + 手动冒烟；编译后至少验证设置窗口和
   菜单面板能打开。
 
-## 10. 1.2.1 发布内容（2026-12-09）
+## 10. 1.2.2 发布内容（2026-12-09）
 
 本次发布包含：
 
 - **Sparkle 自动更新**：`vendor/Sparkle.framework`、Info.plist 更新配置、
   `MaaUpdaterDelegate` 立即安装、构建/打包/CI appcast、`scripts/make-appcast.sh`；
 - **检查更新入口**：左键面板按钮、右键菜单项、设置窗口与通用设置；
-- **更新后重启 MAA**：`restart_maa`/CLI `restart-maa`、watcher `pending_restart_*`、
-  菜单/设置入口；默认关闭，空闲 + 延迟执行；
+- **更新后重启 MAA**：仅保留自动能力（`restart_maa`/watcher `pending_restart_*`）；
+  默认关闭，空闲 + 延迟执行，不提供手动按钮；
 - **终末地 direct 模式修复**：`direct_triggered`/`game_prelaunched` 持久化，
   已处理/锁屏/运行中跳过；
 - 终末地 PlayCover 预启动、设置窗口 MAA/终末地 Tab 改版等前序 WIP。
 
 发布状态：
 
-- `VERSION` 已升到 1.2.1（`CFBundleVersion` 10201）；
+- `VERSION` 已升到 1.2.2（`CFBundleVersion` 10202）；
 - `SPARKLE_ED_PRIVATE_KEY` 已配置为仓库级 GitHub Secret（2026-12-09）；
 - 线上验证：推送 main 后 CI 生成 zip/dmg/sparkle zip + `appcast.xml`；
-- **1.2.0 及更早用户必须手动安装一次 1.2.1** 才能进入自动更新链；
+- **1.2.0 及更早用户必须手动安装一次 1.2.1+** 才能进入自动更新链；
 - 私钥不要提交、不要重新生成（重新生成会让老用户因公钥不匹配收不到更新）。
 
 已知边界仍保留：
 
-- 自动重启 MAA 依赖 `gui.log` 的「发现新版本」，macOS 上不一定有；没有时用
-  菜单/CLI 手动重启；
+- 自动重启 MAA 依赖 `gui.log` 的「发现新版本」，macOS 上不一定有；没有时用户
+  可自行退出/重开 MAA；
 - `direct` 模式会强杀重开 MaaEnd，锁屏会跳过；不想强杀就用 `launch` 模式。
 
 ## 11. 已知坑 / 边界

@@ -28,7 +28,6 @@ struct MenuPanelInfo {
     let status: MenuPanelStatus
     let scope: String
     let projects: [MenuPanelProject]
-    let maaEnabled: Bool
     let error: String?
 }
 
@@ -36,7 +35,6 @@ struct MenuPanelView: View {
     let info: MenuPanelInfo
     let onSettings: () -> Void
     let onOpenLog: () -> Void
-    let onRestartMAA: () -> Void
     let onCheckUpdates: () -> Void
     let onQuit: () -> Void
 
@@ -100,9 +98,6 @@ struct MenuPanelView: View {
 
             MenuPanelRow(title: "设置…", action: onSettings)
             MenuPanelRow(title: "打开日志", action: onOpenLog)
-            if info.maaEnabled {
-                MenuPanelRow(title: "重启 MAA", action: onRestartMAA)
-            }
 
             Divider()
                 .overlay(Color.white.opacity(0.12))
