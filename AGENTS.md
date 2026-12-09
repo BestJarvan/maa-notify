@@ -23,7 +23,7 @@ MaaEnd（终末地 / MXU）的无人值守运行：
 
 - 语言：Python 3.9+（只用标准库）+ Swift 5 / SwiftUI（无 Xcode 工程）
 - 平台：macOS 13+
-- 当前版本：`VERSION` = 1.3.0（2026-12-09 发布，含 Sparkle 自动更新）
+- 当前版本：`VERSION` = 1.2.1（2026-12-09 发布，含 Sparkle 自动更新）
 
 ## 2. 快速命令
 
@@ -300,7 +300,7 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 - Swift 没有单元测试，靠 `build.sh` 编译 + 手动冒烟；编译后至少验证设置窗口和
   菜单面板能打开。
 
-## 10. 1.3.0 发布内容（2026-12-09）
+## 10. 1.2.1 发布内容（2026-12-09）
 
 本次发布包含：
 
@@ -315,10 +315,10 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 
 发布状态：
 
-- `VERSION` 已升到 1.3.0（`CFBundleVersion` 10300）；
+- `VERSION` 已升到 1.2.1（`CFBundleVersion` 10201）；
 - `SPARKLE_ED_PRIVATE_KEY` 已配置为仓库级 GitHub Secret（2026-12-09）；
 - 线上验证：推送 main 后 CI 生成 zip/dmg/sparkle zip + `appcast.xml`；
-- **1.2.0 及更早用户必须手动安装一次 1.3.0** 才能进入自动更新链；
+- **1.2.0 及更早用户必须手动安装一次 1.2.1** 才能进入自动更新链；
 - 私钥不要提交、不要重新生成（重新生成会让老用户因公钥不匹配收不到更新）。
 
 已知边界仍保留：
@@ -349,7 +349,7 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 - **Sparkle 自动更新**：`SUFeedURL` 指向
   `https://github.com/BestJarvan/maa-notify/releases/latest/download/appcast.xml`，
   依赖每个 Release 都上传同名 `appcast.xml` 资产；`CFBundleVersion` 必须单调递增；
-- **首次升级门槛**：1.2.0 及更早没有 Sparkle，必须手动装一次 1.3.0+ 才能进入自动更新链；
+- **首次升级门槛**：1.2.0 及更早没有 Sparkle，必须手动装一次 1.2.1+ 才能进入自动更新链；
 - **签名密钥**：`SUPublicEDKey` 在 Info.plist，私钥只在 GitHub Secret
   `SPARKLE_ED_PRIVATE_KEY`；换 key 会影响已安装用户（Sparkle 允许 key rotation，
   但需要保留旧 key 完成过渡，别随手重新生成）；
@@ -377,7 +377,7 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 ## 13. 发布
 
 ```bash
-# 1. 改 VERSION（例如 1.2.0 → 1.3.0）
+# 1. 改 VERSION（例如 1.2.1 → 1.2.2）
 # 2. 更新 README / AGENTS 中受影响的说明
 # 3. 打包
 ./menuapp/package.sh
