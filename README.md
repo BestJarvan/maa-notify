@@ -706,7 +706,8 @@ PR 合并到 `main` 后，`.github/workflows/release.yml` 会：
 
 ## 更新日志
 
-版本历史、升级说明和版本号规则见 [CHANGELOG.md](CHANGELOG.md)：
+版本历史与升级说明见 [CHANGELOG.md](CHANGELOG.md)，完整版本号规则见
+[docs/versioning.md](docs/versioning.md)：
 
 - 最后一位（1.2.x）：小功能迭代 / 修复；
 - 中间位（1.x.0）：新增兼容或较大功能（例如 MaaEnd 兼容）；

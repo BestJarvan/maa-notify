@@ -4,7 +4,10 @@
 - PR 标题和描述使用简体中文。
 - 用户提示、脚本输出、GitHub Actions 步骤名以简体中文为主。
 - 第三方工具自身输出的英文保持原样，不强行翻译。
-- 当前版本基线为 `1.0.0`，功能迭代时再升级版本号。
+- 版本管理规则见 [docs/versioning.md](docs/versioning.md)：小功能/修复升最后一位，
+  新增兼容/较大功能升中间位，第一位除非维护者明确要求否则不动。
+- 当前版本见根目录 `VERSION`。
+- 发布说明见 [CHANGELOG.md](CHANGELOG.md) 和 `docs/release-notes-*.md`。
 
 ## 单人维护说明
 
