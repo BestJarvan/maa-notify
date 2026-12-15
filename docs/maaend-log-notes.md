@@ -108,7 +108,13 @@
 - 应用日志：`启动任务` / `任务[i]: entry=` / `任务启动失败` / `停止任务` / `state-changed` / `更新检查完成` / `[调度器] 准时触发`；
 - 核心日志：`!!!OnEventNotify!!!` 里的 `Tasker.Task.*`；`[ERR]` 行保留给失败原因兜底；
 - 去重：`(task_id, event_kind)`；
-- 任务顺序：以日志里的提交顺序为准，标签从 `interface.json` + locale 解析，找不到回退 entry；
+- 任务顺序：以 `任务[i]: entry=` 里的**序号 i** 为准。MXU 的 task_spec 由并发线程写出，日志到达顺序会乱（实测 0,2,4,3,1…），按到达顺序排会让报告/飞书任务列表和实际执行顺序不一致（2026-12-13 发现）；标签从 `interface.json` + locale 解析，找不到回退 entry；
+- 核心日志轮转：MaaFramework 会生成 `maafw.bak.<时间>.log.gz` 并重建 `maafw.log`。轮转是先 rename 再 gzip，只按路径重开会丢掉 rename 瞬间的最后几条事件（2026-12-13 14:21:15 的 `AutoEssenceSchedule Succeeded`、14:32:06 的 `AutoCollect Failed` 就因此丢了，报告把两条都当成 running，最后误判 timeout + 兜底关游戏）。`GuiTail` 现在保持只读 fd，检测到 inode 变化时先把旧文件剩余内容读完再切到新文件；轮转/截断日志会带文件名（`maafw.log` / `gui.log`），排查时能区分。
+
+- 核心日志原地截断（2026-12-14 12:53:34）：`maafw.log` 的 inode 不变、大小变小，旧 fd 读不到被截掉的内容，`AutoEssenceSchedule Succeeded`（基质刷取完成）只留在 `maafw.bak.<时间>.log.gz` 里，报告把基质刷取当成 running。现在 `GuiTail` 在截断时按行首时间戳从最新的 `.bak.*`（含 gz）补读 `last_ts` 之后的行，再从头读新文件；测试见 `TestGuiTailRotation.test_truncate_recovers_tail_from_backup`。补读按 `ts < last_ts` 过滤（同毫秒的行保留，重复事件由 `_seen_core` 去重）：2026-12-15 信用点购物的完成事件和上一条 `task end` 同为 12:37:43.915，之前用 `<=` 被过滤掉，报告里一直是 running；测试见 `test_truncate_recovers_same_timestamp_lines`。
+- 2026-12-11 实测 MaaEnd v3.4.0：`--autostart` 下第一条 `任务[1]: entry=` 会**先于**
+  `启动任务, 实例: ..., 任务数: N` 写出（同一秒）。解析器会缓存 10 秒内的
+  `task_spec`，等 `run_start` 到达时补齐，否则任务数永远少 1、运行无法开始；
 - 结束：全部终态 → `tasks-completed` → 进程退出/超时。
 
 ## 4. 还没验证的

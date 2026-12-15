@@ -458,12 +458,12 @@ struct SettingsView: View {
 
             Picker("定时归属", selection: $model.maaendStartMode) {
                 Text("到点前拉起（需同步定时）").tag("launch")
-                Text("到点直接触发（需解锁）").tag("direct")
+                Text("到点直接触发（锁屏也会跑）").tag("direct")
                 Text("只监控（MaaEnd 常驻/自启）").tag("monitor")
             }
             .pickerStyle(.menu)
 
-            Text("“到点前拉起”只负责提前打开 MaaEnd，任务仍由 MaaEnd 的定时策略触发；“到点直接触发”会在到点后由本工具带 --autostart 重启 MaaEnd，不依赖应用内定时器；锁屏时会跳过，避免任务跑一半失败。")
+            Text("“到点前拉起”只负责提前打开 MaaEnd，任务仍由 MaaEnd 的定时策略触发；“到点直接触发”会在到点后由本工具带 --autostart 重启 MaaEnd，不依赖应用内定时器；锁屏也会触发，--autostart 不依赖界面定时器。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
@@ -511,10 +511,10 @@ struct SettingsView: View {
     private var maaEndNotesCard: some View {
         SettingsCard("说明") {
             Text("• 提前量、自动退出在“通用设置”里统一配置。")
-            Text("• 锁屏时应用内定时和直接触发都无法开始任务；请先解锁，或取消锁屏。")
+            Text("• 锁屏时应用内定时会被系统挂起；direct 模式由 --autostart 直接执行，锁屏也会跑（前提是显示器未睡眠）。")
             Text("• Notify 默认会在定时前用 NSWorkspace 预启动 PlayCover 游戏，不需要把定时同步给 MaaEnd。")
-            Text("• MaaEnd 窗口不可见时，前端定时器可能被系统挂起；软件会在定时前尝试唤醒并激活窗口。")
-            Text("• 锁屏需要密码时无法自动解锁，任务可能不会执行。")
+            Text("• MaaEnd 窗口不可见时，前端定时器可能被系统挂起；launch 模式会在定时前尝试唤醒并激活窗口。")
+            Text("• 锁屏本身不影响 direct 模式；系统真正进入睡眠时 watcher 不会执行。")
             Text("• MaaEnd 的“关闭游戏”不真正结束进程时，会由本工具兜底关闭。")
         }
         .font(.caption)

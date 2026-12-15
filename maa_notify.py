@@ -16,6 +16,7 @@ import base64
 import copy
 import ctypes
 import ctypes.util
+import gzip
 import hashlib
 import hmac
 import json
@@ -1912,6 +1913,14 @@ def parse_maaend_app_line(line: str) -> Optional[MaaEndEvent]:
     return None
 
 
+def _spec_index(data: Dict[str, Any]) -> int:
+    """task_spec 的任务序号；缺失时返回 -1（排序时放最后）。"""
+    try:
+        return int(data.get("index"))
+    except (TypeError, ValueError):
+        return -1
+
+
 def parse_maaend_core_line(line: str) -> Optional[MaaEndEvent]:
     """解析 MaaFramework 核心日志（maafw.log）里的任务事件。"""
     match = CORE_LOG_RE.match(line)
@@ -2314,25 +2323,83 @@ def read_tail_lines(path: Path, max_bytes: int = 8_000_000) -> List[str]:
         return []
 
 
+TAIL_TS_RE = re.compile(
+    r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?)(?:\s+[+-]\d{4})?\]"
+)
+
+
+def _tail_line_ts(line: str) -> Optional[datetime]:
+    """从日志行开头的 [YYYY-MM-DD HH:MM:SS.mmm] 取时间；取不到返回 None。"""
+    match = TAIL_TS_RE.match(line)
+    if not match:
+        return None
+    raw = match.group(1)
+    try:
+        if "." in raw:
+            return datetime.strptime(raw, "%Y-%m-%d %H:%M:%S.%f")
+        return datetime.strptime(raw, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
 class GuiTail:
-    """增量读取 gui.log，处理文件截断/轮转。"""
+    """增量读取日志，处理文件截断/轮转。
+
+    保持一个只读 fd：日志轮转通常是先 rename 成 .bak 再 gzip，只靠 2 秒
+    轮询 + 重新打开路径会丢掉 rename 前最后几条事件。fd 跟着旧 inode 走，
+    轮转时先把旧文件剩余部分读完，再切到新文件（2026-12-13 maafw.log
+    轮转丢过两个任务终态，导致报告误判超时）。
+    """
 
     def __init__(self, path: Path):
         self.path = path
         self.offset = 0
         self.ident: Optional[Tuple[int, int]] = None
         self.partial = b""
+        self.last_ts: Optional[datetime] = None
+        self._fh: Optional[Any] = None
+
+    def _close(self) -> None:
+        fh, self._fh = self._fh, None
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+    def __del__(self) -> None:
+        try:
+            self._close()
+        except Exception:  # noqa: BLE001
+            pass
 
     def seek_end(self) -> None:
+        self._close()
         try:
             st = self.path.stat()
-            self.offset = st.st_size
-            self.ident = (st.st_dev, st.st_ino)
-            self.partial = b""
+            fh = self.path.open("rb")
+            fh.seek(st.st_size)
         except OSError:
             self.offset = 0
             self.ident = None
             self.partial = b""
+            return
+        self._fh = fh
+        self.offset = st.st_size
+        self.ident = (st.st_dev, st.st_ino)
+        self.partial = b""
+        self.last_ts = None
+
+    def _read_fd(self) -> bytes:
+        if self._fh is None:
+            return b""
+        try:
+            self._fh.seek(self.offset)
+            data = self._fh.read()
+            self.offset = self._fh.tell()
+        except OSError:
+            return b""
+        return data
 
     def read_new(self) -> List[str]:
         try:
@@ -2340,24 +2407,98 @@ class GuiTail:
         except OSError:
             return []
         ident = (st.st_dev, st.st_ino)
-        if self.ident != ident or st.st_size < self.offset:
-            log.info("gui.log 发生轮转/截断，从头读取")
+        data = b""
+
+        if self.ident != ident:
+            if self._fh is not None:
+                # 轮转：旧文件可能已被 rename 成 .bak（正在 gzip），fd 仍有效，
+                # 先把我们上次读完之后的内容补回来。
+                data += self._read_fd()
+                self._close()
+                self.partial = b""
+                log.info("%s 发生轮转，已读完旧文件再切换", self.path.name)
+            elif self.ident is not None:
+                # watcher 重启后从 state 恢复的 ident 与当前不一致：
+                # 旧 fd 不在，补读不了，只能从头读。
+                self.partial = b""
+                log.info("%s 已轮转，从头读取", self.path.name)
             self.ident = ident
             self.offset = 0
+        elif st.st_size < self.offset:
+            # 原地截断：MaaFramework 轮转时会先把旧内容压成 .bak.*.log.gz，
+            # 再原地截断 live 文件；旧 fd 读不到被截掉的部分，只能从备份补读
+            # 最后一段（2026-12-14 基质刷取完成事件就是这样丢的）。
+            data += self._recover_backup()
+            log.info("%s 发生截断，已从备份补读后从头读取", self.path.name)
+            self._close()
             self.partial = b""
-        try:
-            with self.path.open("rb") as fh:
-                fh.seek(self.offset)
-                data = fh.read()
-                self.offset = fh.tell()
-        except OSError:
-            return []
+            self.offset = 0
+
+        if self._fh is None:
+            try:
+                self._fh = self.path.open("rb")
+                self._fh.seek(self.offset)
+            except OSError:
+                self._close()
+                return []
+            self.ident = ident
+
+        data += self._read_fd()
         if not data:
             return []
         data = self.partial + data
         raw_lines = data.split(b"\n")
         self.partial = raw_lines.pop()
-        return [item.decode("utf-8", errors="replace") for item in raw_lines]
+        lines = [item.decode("utf-8", errors="replace") for item in raw_lines]
+        for line in lines:
+            ts = _tail_line_ts(line)
+            if ts is not None and (self.last_ts is None or ts > self.last_ts):
+                self.last_ts = ts
+        return lines
+
+    def _recover_backup(self) -> bytes:
+        """截断时从最新的 .bak.* 补读 last_ts 之后的行。"""
+        stem = self.path.name.split(".")[0]
+        try:
+            backups = sorted(
+                (item for item in self.path.parent.glob(stem + ".bak.*") if item.is_file()),
+                key=lambda item: item.stat().st_mtime,
+                reverse=True,
+            )
+        except OSError:
+            return b""
+        if not backups:
+            return b""
+        backup = backups[0]
+        recovered: List[str] = []
+        try:
+            if backup.name.endswith(".gz"):
+                handle = gzip.open(backup, "rt", encoding="utf-8", errors="replace")
+            else:
+                handle = backup.open("r", encoding="utf-8", errors="replace")
+            with handle:
+                for line in handle:
+                    ts = _tail_line_ts(line)
+                    if ts is None:
+                        continue
+                    # 只丢弃严格早于 last_ts 的行；同一毫秒内的行不能丢：
+                    # 2026-12-15 信用点购物的完成事件和上一条 task end 同为
+                    # 12:37:43.915，被 <= 过滤掉，报告里任务一直是 running。
+                    if self.last_ts is not None and ts < self.last_ts:
+                        continue
+                    recovered.append(line.rstrip("\n"))
+                    # 没有 last_ts（watcher 重启后截断）时只保留最后一段，避免整份旧日志重复处理
+                    if self.last_ts is None and len(recovered) > 500:
+                        recovered.pop(0)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("从 %s 补读失败：%s", backup.name, exc)
+            return b""
+        if not recovered:
+            return b""
+        log.info(
+            "%s 截断，从 %s 补读 %d 行", self.path.name, backup.name, len(recovered)
+        )
+        return ("\n".join(recovered) + "\n").encode("utf-8")
 
 
 class ReasonFinder:
@@ -3008,7 +3149,7 @@ def report_to_text(report: Dict[str, Any]) -> str:
             line += "：未执行"
         elif item["state"] == "running":
             line += "：未完成"
-        elif item["duration_seconds"]:
+        elif item["duration_seconds"] is not None:
             line += "　%s" % fmt_duration(item["duration_seconds"])
         lines.append(line)
     if report.get("start_failed_reason"):
@@ -3282,7 +3423,7 @@ def build_feishu_payload(report: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[st
                     line += "：未执行"
                 elif item["state"] == "running":
                     line += "：未完成"
-                elif item["duration_seconds"]:
+                elif item["duration_seconds"] is not None:
                     line += "　%s" % fmt_duration(item["duration_seconds"])
                 lines.append(line)
 
@@ -3607,6 +3748,7 @@ class Watcher:
             self.state = default_state(now)
             self.installed_at = now
             self._mark_past_slots_ignored(now)
+            self._sync_schedule_times(now)
             self.tail.seek_end()
             self.asst_tail.seek_end()
             self._init_maa_version(now)
@@ -3635,6 +3777,7 @@ class Watcher:
             log.info("从日志接管运行中的任务：%s", self.active.slot_key)
         self.asst_tail.seek_end()
         self._init_maa_version(now)
+        self._sync_schedule_times(now)
         self._save_state()
 
     def _init_maa_version(self, now: datetime) -> None:
@@ -3667,6 +3810,43 @@ class Watcher:
             slot = datetime(now.year, now.month, now.day, hour, minute)
             if slot + timedelta(minutes=self._grace()) < now:
                 handled[slot.strftime("%Y-%m-%dT%H:%M")] = "ignored"
+
+    def _sync_schedule_times(self, now: datetime) -> None:
+        """记录当前定时；新增且今天已经过去的时段直接标记忽略。
+
+        改设置后 watcher 会重启，新加的时间如果今天已经过点，
+        ``_check_missed`` 会把它当成“漏跑”立刻推送一条未完成卡片。
+        这类时段在改动之前并不存在，不可能漏跑，直接标成 ignored。
+        """
+        current = ["%02d:%02d" % (hour, minute) for hour, minute in self.schedule]
+        previous = self.state.get("schedule_times")
+        if previous is None or not isinstance(previous, list):
+            self.state["schedule_times"] = current
+            return
+        previous = [str(item) for item in previous]
+        if previous == current:
+            return
+        handled = self.state.setdefault("handled_slots", {})
+        skipped = []
+        for item in current:
+            if item in previous:
+                continue
+            hour, minute = (int(part) for part in item.split(":"))
+            slot = datetime(now.year, now.month, now.day, hour, minute)
+            if slot < now:
+                key = slot.strftime("%Y-%m-%dT%H:%M")
+                handled[key] = "ignored"
+                skipped.append(item)
+        self.state["schedule_times"] = current
+        if skipped:
+            log.info(
+                "定时已更新：%s → %s；今天已过的新增时段 %s 直接忽略",
+                "、".join(previous),
+                "、".join(current),
+                "、".join(skipped),
+            )
+        else:
+            log.info("定时已更新：%s → %s", "、".join(previous), "、".join(current))
 
     def _bootstrap_active(self, now: datetime) -> Optional[Run]:
         lines = read_all_lines(expand_path(self.cfg["maa"]["gui_log"]))
@@ -3797,7 +3977,7 @@ class Watcher:
                     self.prestart_woken = set(sorted(self.prestart_woken)[-20:])
                 state = screen_state()
                 if state.get("locked"):
-                    log.warning("任务前检测到锁屏，定时可能不会触发（%s）", key)
+                    log.warning("任务前检测到锁屏，应用内定时可能不会触发（%s）", key)
                 elif state.get("awake") is False:
                     log.info("任务前显示器处于睡眠（%s）", key)
                 if wake_display():
@@ -3833,7 +4013,7 @@ class Watcher:
                 if (screen_state() or {}).get("locked"):
                     log.warning("到点时仍处于锁屏，无法自动解锁（%s）", key)
                 log.warning(
-                    "到点后仍未检测到终末地运行，再次唤醒并激活窗口（%s）", key
+                    "到点后仍未检测到终末地运行，再次唤醒屏幕（%s）", key
                 )
                 wake_display()
                 self._activate_target()
@@ -3916,6 +4096,7 @@ class Watcher:
             self.schedule = read_schedule(self.cfg)
         except Exception as exc:  # noqa: BLE001
             log.warning("刷新定时失败：%s", exc)
+        self._sync_schedule_times(now)
 
     def _slot_for_event(
         self, ts: datetime
@@ -4589,9 +4770,13 @@ class MaaEndWatcher(Watcher):
         self.game_prelaunched: set = set(
             str(item) for item in (self.state.get("game_prelaunched") or [])
         )
-        self.direct_blocked: set = set()
         self.pretask_started_at: Optional[datetime] = None
         self.pending_start: Optional[Dict[str, Any]] = None
+        # MXU 有时会先写 task_spec、再写 run_start（同一秒），先缓存这些
+        # 提前到达的任务清单，等 run_start 到达时补进 pending_start。
+        # 元组是 (到达时间, 任务序号, entry)：MXU 的 task_spec 由多个线程
+        # 写出，日志顺序可能乱序（0,2,4,3,1…），必须按序号重排。
+        self._spec_buffer: List[Tuple[datetime, int, str]] = []
         self._run_instance_name = ""
         self.buffered_core: List[MaaEndEvent] = []
         self.last_core_error: Optional[Tuple[datetime, str]] = None
@@ -4656,6 +4841,7 @@ class MaaEndWatcher(Watcher):
             )
             self.state["maaend_resource_hash"] = self._resource_hash()
             self._mark_past_slots_ignored(now)
+            self._sync_schedule_times(now)
             self.tail.seek_end()
             self.core_tail.seek_end()
             self._save_state(None)
@@ -4689,6 +4875,7 @@ class MaaEndWatcher(Watcher):
         if not restored:
             self.tail.seek_end()
             self.core_tail.seek_end()
+        self._sync_schedule_times(now)
         self._save_state()
 
     def _bootstrap_active(self, now: datetime) -> Optional[Run]:
@@ -4711,14 +4898,21 @@ class MaaEndWatcher(Watcher):
         if start_index is None or start_ts is None:
             return None
 
-        entries: List[str] = []
+        specs: List[Tuple[int, str]] = []
         for event in app_events[start_index:]:
-            if event.kind == "task_spec" and len(entries) < count:
-                entries.append(str(event.data.get("entry") or ""))
+            if event.kind == "task_spec" and len(specs) < count:
+                specs.append(
+                    (
+                        _spec_index(event.data),
+                        str(event.data.get("entry") or ""),
+                    )
+                )
             elif event.kind in ("run_done", "run_stopped", "start_failed"):
                 return None
-        if len(entries) < count:
+        if len(specs) < count:
             return None
+        specs.sort(key=lambda item: (item[0] < 0, item[0]))
+        entries = [entry for _, entry in specs]
         entries = [item for item in entries if item and not item.startswith("MXU_")]
         if start_ts < self.installed_at:
             return None
@@ -4842,6 +5036,7 @@ class MaaEndWatcher(Watcher):
             self.schedule = read_maaend_schedule(self.cfg)
         except Exception as exc:  # noqa: BLE001
             log.warning("刷新终末地定时失败：%s", exc)
+        self._sync_schedule_times(now)
 
     # -- 事件 --------------------------------------------------------------
 
@@ -4879,15 +5074,24 @@ class MaaEndWatcher(Watcher):
                 "ts": event.ts,
                 "count": count,
                 "entries": [],
+                "specs": [],
                 "instance_id": str(event.data.get("instance_id") or ""),
             }
+            # 先于 run_start 到达的 task_spec 要补进来，否则永远凑不齐
+            # count，运行会一直卡在 pending 直到超时。
+            self._seed_pending_specs(self.pending_start, event.ts)
             return
         if kind == "task_spec":
             pending = self.pending_start
+            entry = str(event.data.get("entry") or "")
+            index = _spec_index(event.data)
             if pending is None:
+                self._spec_buffer.append((event.ts, index, entry))
+                del self._spec_buffer[:-200]
                 return
             if len(pending["entries"]) < pending["count"]:
-                pending["entries"].append(str(event.data.get("entry") or ""))
+                pending["entries"].append(entry)
+                pending.setdefault("specs", []).append((index, entry))
                 if len(pending["entries"]) >= pending["count"]:
                     self._start_run_from_specs(pending, event.ts)
             return
@@ -4911,6 +5115,39 @@ class MaaEndWatcher(Watcher):
                 self.active.end_pending_since = event.ts
             return
 
+    def _seed_pending_specs(self, pending: Dict[str, Any], ts: datetime) -> None:
+        """把 run_start 之前写入的 task_spec 补进本次运行。
+
+        MXU 3.4.0 在 ``--autostart`` 下会先写一条 task_spec，再写 run_start
+        （同一秒内）；旧逻辑会把这条丢掉，导致 entries 永远比 count 少 1，
+        运行卡在 pending 直到 60 秒超时，最终误报“未检测到运行”。
+        """
+        if not self._spec_buffer:
+            return
+        recent = [
+            (item_ts, index, entry)
+            for item_ts, index, entry in self._spec_buffer
+            if 0 <= (ts - item_ts).total_seconds() <= 10
+        ]
+        self._spec_buffer = []
+        if not recent:
+            return
+        # 日志里 task_spec 的先后顺序不可靠（多线程写），按任务序号重排。
+        recent.sort(key=lambda item: (item[1] < 0, item[1]))
+        entries: List[str] = []
+        specs: List[Tuple[int, str]] = []
+        for _, index, entry in recent:
+            if not entry or entry in entries:
+                continue
+            entries.append(entry)
+            specs.append((index, entry))
+            if len(entries) >= pending["count"]:
+                break
+        pending["entries"] = entries
+        pending["specs"] = specs
+        if len(pending["entries"]) >= pending["count"]:
+            self._start_run_from_specs(pending, ts)
+
     def _expected_from_entries(self, entries: List[str]) -> List[ExpectedTask]:
         out: List[ExpectedTask] = []
         for entry in entries:
@@ -4924,11 +5161,23 @@ class MaaEndWatcher(Watcher):
         self.pending_start = None
         self._seen_core = set()
         instance_id = str(pending.get("instance_id") or "")
-        raw_entries = [
-            item
-            for item in pending.get("entries") or []
-            if item
-        ]
+        specs = pending.get("specs") or []
+        if specs:
+            # MXU 的 task_spec 是并发写日志的，到达顺序 ≠ 实际执行顺序；
+            # 任务序号（任务[N]）才是真实顺序，报告/飞书都按它排列。
+            raw_entries = [
+                entry
+                for _, entry in sorted(
+                    specs, key=lambda item: (item[0] < 0, item[0])
+                )
+                if entry
+            ]
+        else:
+            raw_entries = [
+                item
+                for item in pending.get("entries") or []
+                if item
+            ]
         skipped = [item for item in raw_entries if item.startswith("MXU_")]
         if skipped:
             # MXU_KILLPROC 会杀掉 MaaEnd 自己，永远不会返回终态，不能算任务。
@@ -5151,7 +5400,12 @@ class MaaEndWatcher(Watcher):
         return True
 
     def _check_direct_trigger(self, now: datetime) -> None:
-        """direct 模式：应用内定时器没触发时，到点后改为启动时直接执行。"""
+        """direct 模式：应用内定时器没触发时，到点后改为启动时直接执行。
+
+        锁屏照常触发：锁屏只会让 MaaEnd 前端的定时器挂起，而
+        ``--autostart`` 是在启动时直接执行，不依赖那个定时器；
+        只要显示器没有真正睡眠，任务可以在锁屏状态下跑完。
+        """
         section = self.cfg.get("maaend") or {}
         if str(section.get("start_mode") or "launch") != "direct":
             return
@@ -5178,17 +5432,9 @@ class MaaEndWatcher(Watcher):
                 now - self.pretask_started_at
             ).total_seconds() <= 300:
                 return
-            # 锁屏时 MaaEnd 的界面定时本来就不会触发，强行拉起只会
-            # 让任务跑一半失败/取消，还反复把 App 调起来。
-            if (screen_state() or {}).get("locked"):
-                if key not in self.direct_blocked:
-                    self.direct_blocked.add(key)
-                    log.warning(
-                        "屏幕已锁定，跳过直接触发终末地任务（%s）；"
-                        "解锁后可在 MaaEnd 手动开始",
-                        key,
-                    )
-                return
+            # 锁屏不跳过：MaaEnd 的界面定时在锁屏时会被系统挂起，但
+            # --autostart 是启动即执行，不依赖界面定时器。只要保活让
+            # 显示器不睡，锁屏状态下任务可以正常跑完。
             self.direct_triggered.add(key)
             self.direct_triggered = set(sorted(self.direct_triggered)[-20:])
             self.state["direct_triggered"] = sorted(self.direct_triggered)
@@ -5414,6 +5660,19 @@ class MaaEndWatcher(Watcher):
             return None
 
     def _activate_target(self) -> None:
+        # dry-run 只观察，不把 MaaEnd 拉到前台（未运行时 activate 还会把 App 拉起来）。
+        if self.dry_run:
+            return
+        # 只有 launch 模式需要激活窗口，让 MaaEnd 前端的定时器恢复。
+        # direct 模式任务由 _direct_launch() 带 --autostart 拉起；在这里对
+        # 未运行的 App 发 activate，macOS 会隐式启动一个没有 --autostart 的
+        # MaaEnd，表现为“App 被拉起来了但任务不跑”，之后还要多退出一次。
+        # monitor 模式则完全不碰 MaaEnd。
+        if (
+            str((self.cfg.get("maaend") or {}).get("start_mode") or "launch")
+            != "launch"
+        ):
+            return
         try:
             subprocess.run(
                 [

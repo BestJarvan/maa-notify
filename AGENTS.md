@@ -23,12 +23,12 @@ MaaEnd（终末地 / MXU）的无人值守运行：
 
 - 语言：Python 3.9+（只用标准库）+ Swift 5 / SwiftUI（无 Xcode 工程）
 - 平台：macOS 13+
-- 当前版本：`VERSION` = 1.2.3（2026-12-09 发布，含 Sparkle 自动更新）
+- 当前版本：`VERSION` = 1.2.4（2026-12-15 发布）
 
 ## 2. 快速命令
 
 ```bash
-# 全量测试（当前 132 个）
+# 全量测试（当前 153 个）
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 
 # 单个测试类
@@ -111,6 +111,7 @@ MAA 运行在 App Sandbox 容器里，launchd 下的 Python 直接读容器会�
 | `scripts/generate-sparkle-key.swift` | 一次性生成 EdDSA 更新签名密钥 |
 | `scripts/make-appcast.sh` | 用 Sparkle 工具生成/签名 `appcast.xml` |
 | `scripts/test-sparkle-update.sh` | 不安装、本地 appcast 端到端验证 Sparkle 自动更新 |
+| `scripts/maaend-launch-forensics.py` | 抓 MaaEnd 被拉起现场（argv / 父进程 / osascript）的调试脚本 |
 | `tests/test_maa_notify.py` | 日志解析、更新提醒、重启、状态机、通知 payload |
 | `tests/test_maaend*.py` | 终末地配置、日志、状态机、DMG 更新 |
 | `config.example.json` | 配置参考；不要提交真实 Webhook |
@@ -258,7 +259,7 @@ CLI 全局参数：`--config`、`--dry-run`、`--verbose`、`--state-dir`。
 | `.../feed/` | MAA 日志镜像（gui/asst/asst.bak/interface/Default.plist/prefs.plist） |
 
 `state.json` 重要键：`installed_at`、`gui_offset`/`gui_ident`、`handled_slots`、
-`active`、`last_run`、`handled_updates`、`pending`、`maa_app_version`、
+`schedule_times`、`active`、`last_run`、`handled_updates`、`pending`、`maa_app_version`、
 `pending_quit_at`/`pending_quit_slot`、`pending_restart_at`/`pending_restart_version`、
 `last_update`、`last_maa_restart`、`auto_started`、`direct_triggered`（终末地
 已直接触发的 slot，watcher 重启后仍有效）、`game_prelaunched`。
@@ -287,7 +288,7 @@ CLI 全局参数：`--config`、`--dry-run`、`--verbose`、`--state-dir`。
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 ```
 
-- 目前 132 个测试；纯标准库，临时目录 + `unittest.mock`；
+- 目前 153 个测试；纯标准库，临时目录 + `unittest.mock`；
 - 常用模式：`object.__new__(mn.Watcher)` 构造轻量 watcher、patch `STATE_PATH`、
   patch `subprocess.run`、`tempfile.TemporaryDirectory`；
 - 更新提醒测试在 `TestUpdateNotification` / `TestUpdateRestartWiring`；
@@ -302,23 +303,24 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 - Swift 没有单元测试，靠 `build.sh` 编译 + 手动冒烟；编译后至少验证设置窗口和
   菜单面板能打开。
 
-## 10. 1.2.3 发布内容（2026-12-09）
+## 10. 1.2.4 发布内容（2026-12-15）
 
 本次发布包含：
 
-- **Sparkle 自动更新**：`vendor/Sparkle.framework`、Info.plist 更新配置、
-  `MaaUpdaterDelegate` 立即安装、构建/打包/CI appcast、`scripts/make-appcast.sh`；
-- **检查更新入口**：左键面板「检查更新…」条目（位于「设置…」下方）、右键菜单项、设置窗口与通用设置；
-- **应用图标 / 主图**：`menuapp/AppIcon.icns` + `docs/images/maa-notify-icon.*`；
-- **更新后重启 MAA**：仅保留自动能力（`restart_maa`/watcher `pending_restart_*`）；
-  默认关闭，空闲 + 延迟执行，不提供手动按钮；
-- **终末地 direct 模式修复**：`direct_triggered`/`game_prelaunched` 持久化，
-  已处理/锁屏/运行中跳过；
-- 终末地 PlayCover 预启动、设置窗口 MAA/终末地 Tab 改版等前序 WIP。
+- **MaaEnd 日志读取**：`GuiTail` 保持只读 fd，轮转时先读完旧文件；原地截断时
+  按时间戳从最新 `.bak.*`（含 gz）补读，同毫秒事件保留，补读失败不再让 watcher 崩掉；
+- **MaaEnd 任务清单**：缓存先于 `run_start` 到达的 `task_spec`，按 `任务[i]` 序号
+  重排（含 watcher 启动接管），修复任务顺序错乱与卡 pending；
+- **改定时不补报**：`state.schedule_times` 记录当前定时，新增且今天已过的时段
+  直接标成 `ignored`；
+- **direct 模式**：锁屏照常触发；窗口激活只在 `launch` 模式下执行，避免
+  direct/monitor 隐式拉起 MaaEnd；
+- **展示修复**：0 秒任务也显示耗时；dry-run 下不激活 MaaEnd 窗口；
+- 测试隔离：MaaEnd 测试默认不激活窗口 / 不唤醒屏幕，避免误拉起本机 App。
 
 发布状态：
 
-- `VERSION` 已升到 1.2.3（`CFBundleVersion` 10203）；
+- `VERSION` 已升到 1.2.4（`CFBundleVersion` 10204）；
 - `SPARKLE_ED_PRIVATE_KEY` 已配置为仓库级 GitHub Secret（2026-12-09）；
 - 线上验证：推送 main 后 CI 生成 zip/dmg/sparkle zip + `appcast.xml`；
 - **1.2.0 及更早用户必须手动安装一次 1.2.1+** 才能进入自动更新链；
@@ -328,7 +330,7 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 
 - 自动重启 MAA 依赖 `gui.log` 的「发现新版本」，macOS 上不一定有；没有时用户
   可自行退出/重开 MAA；
-- `direct` 模式会强杀重开 MaaEnd，锁屏会跳过；不想强杀就用 `launch` 模式。
+- `direct` 模式会强杀重开 MaaEnd，锁屏也会触发（默认锁屏场景）；不想强杀就用 `launch` 模式。
 
 ## 11. 已知坑 / 边界
 
@@ -343,9 +345,12 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 - **自动重启的空闲判断有盲区**：只看 `active`（MaaNotify 跟踪到的运行）。
   用户在 MAA 里手动点的、`notify_manual_runs=false` 没跟到的任务不在保护范围内，
   文档里已注明；
+- **改定时不补报**：watcher 把当前定时记录在 `state.schedule_times`；重启后发现
+  新增且今天已过的时段，会写进 `handled_slots` 标成 `ignored`，避免 `_check_missed`
+  立刻推一条“未检测到运行”。首次升级时没有该键，只记录不补标记；
 - **MaaEnd 定时**：`launch` 模式必须先把定时同步进 MXU 实例策略，否则应用被
   提前拉起也不会自动开始任务；`direct` 模式会在到点后强制重启 MaaEnd，
-  锁屏/已处理 slot 会跳过，但不要同时用 direct 和手动操作，容易误以为被反复调起；
+  已处理 slot 会跳过（锁屏照常触发），但不要同时用 direct 和手动操作，容易误以为被反复调起；
   细节见 `docs/maaend-schedule-pitfall.md`；
 - **PlayCover 路径**：游戏容器和启动器路径与机器相关，默认值写死；
   `config.example.json` 里不要保留个人绝对路径；

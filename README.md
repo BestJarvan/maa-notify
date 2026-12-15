@@ -11,7 +11,7 @@
 
 <p>
   <img alt="macOS" src="https://img.shields.io/badge/macOS-13%2B-111111?logo=apple&logoColor=white">
-  <img alt="版本" src="https://img.shields.io/badge/版本-1.2.3-2ea44f">
+  <img alt="版本" src="https://img.shields.io/badge/版本-1.2.4-2ea44f">
   <img alt="License" src="https://img.shields.io/badge/License-MIT-blue">
   <a href="https://github.com/BestJarvan/maa-notify/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/BestJarvan/maa-notify?label=release"></a>
   <a href="https://github.com/BestJarvan/maa-notify/actions/workflows/pr-review.yml"><img alt="PR 审核" src="https://github.com/BestJarvan/maa-notify/actions/workflows/pr-review.yml/badge.svg?branch=main"></a>
@@ -83,7 +83,7 @@ MaaNotify 补的是这一段：
 
 ### 方式一：DMG（推荐）
 
-1. 打开 [Releases](https://github.com/BestJarvan/maa-notify/releases/latest)，下载 `MaaNotify-1.2.3.dmg`
+1. 打开 [Releases](https://github.com/BestJarvan/maa-notify/releases/latest)，下载 `MaaNotify-1.2.4.dmg`
 2. 双击挂载 DMG
 3. 双击 `安装.command`
 4. 按提示完成安装，菜单栏会出现 MaaNotify 图标
@@ -92,10 +92,10 @@ MaaNotify 补的是这一段：
 
 ### 方式二：ZIP
 
-下载 `MaaNotify-1.2.3.zip`，解压后运行：
+下载 `MaaNotify-1.2.4.zip`，解压后运行：
 
 ```bash
-cd MaaNotify-1.2.3
+cd MaaNotify-1.2.4
 ./install_menuapp.sh
 ```
 
@@ -242,7 +242,7 @@ swift scripts/generate-sparkle-key.swift
 ```bash
 SPARKLE_BIN=/path/to/Sparkle/bin \
 SPARKLE_KEY_FILE=/path/to/private-key \
-./scripts/make-appcast.sh 1.2.3
+./scripts/make-appcast.sh 1.2.4
 ```
 
 如果仓库没有配置 `SPARKLE_ED_PRIVATE_KEY`，发布仍会继续，但不会上传
@@ -270,9 +270,11 @@ SPARKLE_KEY_FILE=/path/to/private-key \
 - `instance`：MXU 里的实例名（设置里能看到，例如“全套日常”）；
 - `start_mode`：
   - `launch`（默认）：到点前 `auto_start_lead_minutes` 分钟（默认 5）拉起 MaaEnd，但**不直接开始任务**；真正执行仍由 MaaEnd 的应用内定时在整点触发——和 MAA 的行为一致；
-  - `direct`：到点后 `direct_trigger_delay_seconds`（默认 65 秒）仍没有检测到应用内定时触发时，强制退出并用 `--autostart -i <实例> -q` 重开 MaaEnd，直接执行任务。**每个定时只触发一次**，状态会写入 `state-maaend.json`，watcher 重启不会重复拉起；已处理过的定时、正在运行和锁屏时会跳过。适合定时同步不可靠的场景；
+  - `direct`：到点后 `direct_trigger_delay_seconds`（默认 65 秒）仍没有检测到应用内定时触发时，强制退出并用 `--autostart -i <实例> -q` 重开 MaaEnd，直接执行任务。**每个定时只触发一次**，状态会写入 `state-maaend.json`，watcher 重启不会重复拉起；已处理过的定时、正在运行时会跳过；锁屏不会跳过，因为 `--autostart` 不依赖 MaaEnd 的界面定时器。适合定时同步不可靠的场景；
   - `monitor`：完全不拉起，适合 MaaEnd 常驻/开机自启的场景。
 - `schedule_times`：MaaNotify 的定时（漏跑提醒、屏幕唤醒、提前量都以它为准）。
+  修改定时后，如果新加的时间今天已经过去，watcher 会直接把它标成已忽略，
+  不会补发“未检测到运行”；第二天按新时间正常跑。
 
 > 手动在 MaaEnd 里开始的运行默认不推送；把 `policy.notify_manual_runs` 设为 `true` 后，任意实例的手动运行也会生成报告（`MXU_KILLPROC` 这类内部任务不会出现在报告里）。
 >
@@ -472,7 +474,7 @@ tail -30 "$HOME/Library/Application Support/MaaNotify/menuapp/launchd.err.log"
 ```text
 maa-notify/
 ├── maa_notify.py                 # 解析、状态机、通知、CLI
-├── VERSION                       # 版本号，当前 1.2.3
+├── VERSION                       # 版本号，当前 1.2.4
 ├── config.example.json
 ├── install_menuapp.sh            # ZIP 安装脚本
 ├── 安装.command                   # DMG 双击安装入口
@@ -553,7 +555,7 @@ open build/MaaNotify.app
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 ```
 
-当前 132 个测试，覆盖：
+当前 153 个测试，覆盖：
 
 - 同名刷理智任务映射；
 - 重试、失败、取消、超时；
@@ -569,7 +571,7 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 - 多项目运行时与状态隔离；
 - PlayCover 关游戏兜底（仅在上游任务报告完成后触发）；
 - 定时同步到 MaaEnd（策略创建/更新、运行中退出重开、保留其他策略）；
-- direct 模式直接触发（只触发一次、已处理/锁屏跳过、状态持久化）；
+- direct 模式直接触发（只触发一次、已处理/运行中跳过、锁屏照常触发、状态持久化）；
 - MaaEnd 自动更新（版本比较、缓存扫描、dry-run 不落盘）；
 - 手动运行（`policy.notify_manual_runs`，支持任意实例，过滤 `MXU_` 内部任务）；
 - 真实日志回放（本机不存在或日志已轮转时跳过）。
@@ -583,12 +585,12 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 产物：
 
 ```text
-dist/MaaNotify-1.2.3.zip              # 完整安装包（zip 安装脚本）
-dist/MaaNotify-1.2.3.zip.sha256
-dist/MaaNotify-1.2.3.dmg              # 双击安装
-dist/MaaNotify-1.2.3.dmg.sha256
-dist/MaaNotify-1.2.3-sparkle.zip      # Sparkle 更新包（只含 .app）
-dist/MaaNotify-1.2.3-sparkle.zip.sha256
+dist/MaaNotify-1.2.4.zip              # 完整安装包（zip 安装脚本）
+dist/MaaNotify-1.2.4.zip.sha256
+dist/MaaNotify-1.2.4.dmg              # 双击安装
+dist/MaaNotify-1.2.4.dmg.sha256
+dist/MaaNotify-1.2.4-sparkle.zip      # Sparkle 更新包（只含 .app）
+dist/MaaNotify-1.2.4-sparkle.zip.sha256
 ```
 
 zip / dmg 是给人手动安装的完整包；`-sparkle.zip` 只给自动更新用：
@@ -692,7 +694,7 @@ PR
 
 ```bash
 cat VERSION
-# 1.2.3
+# 1.2.4
 ```
 
 PR 合并到 `main` 后，`.github/workflows/release.yml` 会：
@@ -705,7 +707,7 @@ PR 合并到 `main` 后，`.github/workflows/release.yml` 会：
 6. 创建 `v$(cat VERSION)` 标签和 GitHub Release，上传上述产物。
 
 自动更新要求每次发版都递增 `VERSION`（`CFBundleVersion` 由它计算：
-`1.2.3 → 10203`）。
+`1.2.4 → 10204`）。
 
 ## 更新日志
 

@@ -121,6 +121,8 @@ class MaaEndWatcherFixture(unittest.TestCase):
             mock.patch.object(mn, "APP_SUPPORT", root),
             mock.patch.object(mn, "LOG_DIR", root / "applogs"),
             mock.patch.object(mn, "HISTORY_PATH", root / "runs.jsonl"),
+            # 测试只跑状态机，不真的去唤醒显示器。
+            mock.patch.object(mn, "wake_display", return_value=True),
         ]
         for item in self.patches:
             item.start()
@@ -136,6 +138,10 @@ class MaaEndWatcherFixture(unittest.TestCase):
         watcher.state["handled_slots"] = {}
         watcher.tail.seek_end()
         watcher.core_tail.seek_end()
+        # 默认把“激活 MaaEnd 窗口”换成空操作：launch 模式下它会通过
+        # osascript 把本机 MaaEnd 拉到前台，未运行时甚至会把 App 拉起来。
+        # 需要测试真实行为的用例自行调用 MaaEndWatcher._activate_target。
+        watcher._activate_target = lambda: None
         self.addCleanup(watcher.keeper.stop)
         return watcher
 
@@ -425,7 +431,6 @@ class TestDirectTrigger(MaaEndWatcherFixture):
         watcher.last_trigger = None
         watcher.pretask_started_at = None
         watcher.direct_triggered = set()
-        watcher.direct_blocked = set()
         watcher._test_slot_key = slot.strftime("%Y-%m-%dT%H:%M")
         screen_patch = mock.patch.object(
             mn, "screen_state", return_value={"locked": False}
@@ -473,12 +478,41 @@ class TestDirectTrigger(MaaEndWatcherFixture):
         self.assertEqual(calls, [True])
         self.assertIn(watcher._test_slot_key, watcher.state["direct_triggered"])
 
-    def test_skips_when_screen_locked(self):
+    def test_triggers_when_screen_locked(self):
         watcher, calls = self.prepare()
         with mock.patch.object(mn, "screen_state", return_value={"locked": True}):
             watcher._check_direct_trigger(datetime.now())
-        self.assertEqual(calls, [])
-        self.assertNotIn(watcher._test_slot_key, watcher.direct_triggered)
+        self.assertEqual(calls, [True])
+        self.assertIn(watcher._test_slot_key, watcher.direct_triggered)
+        self.assertIn(watcher._test_slot_key, watcher.state["direct_triggered"])
+
+    def test_activate_target_does_not_launch_in_direct_mode(self):
+        watcher = self.make_watcher()
+        watcher.dry_run = False
+        watcher.cfg["maaend"]["start_mode"] = "direct"
+        with mock.patch.object(mn.subprocess, "run") as run:
+            mn.MaaEndWatcher._activate_target(watcher)
+        run.assert_not_called()
+
+    def test_activate_target_does_not_launch_in_monitor_mode(self):
+        watcher = self.make_watcher()
+        watcher.dry_run = False
+        watcher.cfg["maaend"]["start_mode"] = "monitor"
+        with mock.patch.object(mn.subprocess, "run") as run:
+            mn.MaaEndWatcher._activate_target(watcher)
+        run.assert_not_called()
+
+    def test_activate_target_in_launch_mode(self):
+        watcher = self.make_watcher()
+        watcher.cfg["maaend"]["start_mode"] = "launch"
+        with mock.patch.object(mn.subprocess, "run") as run:
+            run.return_value = SimpleNamespace(returncode=0)
+            # dry-run 下不碰 MaaEnd
+            mn.MaaEndWatcher._activate_target(watcher)
+            run.assert_not_called()
+            watcher.dry_run = False
+            mn.MaaEndWatcher._activate_target(watcher)
+        run.assert_called_once()
 
     def test_direct_launch_arguments(self):
         watcher = self.make_watcher()
@@ -751,6 +785,174 @@ class TestBuildRuntimes(MaaEndWatcherFixture):
         runtimes = mn.build_runtimes(cfg, Path("config.json"))
         self.assertEqual(len(runtimes), 1)
         self.assertIsInstance(runtimes[0], mn.Watcher)
+
+class TestAppEventOrder(MaaEndWatcherFixture):
+    """MXU 3.4.0 会先写 task_spec 再写 run_start，任务清单不能丢。"""
+
+    def make_event(self, now, kind, **data):
+        return mn.MaaEndEvent(ts=now, kind=kind, data=data)
+
+    def test_spec_before_run_start_is_not_lost(self):
+        watcher = self.make_watcher()
+        now = datetime.now().replace(microsecond=0)
+        watcher._on_app_event(self.make_event(now, "task_spec", entry="VisitFriends"), now)
+        watcher._on_app_event(
+            self.make_event(now, "run_start", instance_id="i1", count=2), now
+        )
+        watcher._on_app_event(self.make_event(now, "task_spec", entry="Close"), now)
+        self.assertIsNotNone(watcher.active)
+        self.assertEqual(
+            [task.key for task in watcher.active.tasks], ["VisitFriends", "Close"]
+        )
+        self.assertIsNone(watcher.pending_start)
+
+    def test_all_specs_before_run_start_starts_immediately(self):
+        watcher = self.make_watcher()
+        now = datetime.now().replace(microsecond=0)
+        watcher._on_app_event(self.make_event(now, "task_spec", entry="VisitFriends"), now)
+        watcher._on_app_event(self.make_event(now, "task_spec", entry="Close"), now)
+        watcher._on_app_event(
+            self.make_event(now, "run_start", instance_id="i1", count=2), now
+        )
+        self.assertIsNotNone(watcher.active)
+        self.assertEqual(
+            [task.key for task in watcher.active.tasks], ["VisitFriends", "Close"]
+        )
+
+    def test_stale_specs_are_not_seeded(self):
+        watcher = self.make_watcher()
+        now = datetime.now().replace(microsecond=0)
+        old = now - timedelta(seconds=30)
+        watcher._on_app_event(self.make_event(old, "task_spec", entry="VisitFriends"), old)
+        watcher._on_app_event(
+            self.make_event(now, "run_start", instance_id="i1", count=2), now
+        )
+        self.assertIsNotNone(watcher.pending_start)
+        self.assertEqual(watcher.pending_start["entries"], [])
+
+    def test_specs_are_reordered_by_task_index(self):
+        """task_spec 日志会乱序（0,2,4,3,1…），任务清单必须按序号排。"""
+        watcher = self.make_watcher()
+        now = datetime.now().replace(microsecond=0)
+        for index, entry in [(2, "Close"), (0, "VisitFriends"), (1, "DijiangRewards")]:
+            watcher._on_app_event(
+                self.make_event(now, "task_spec", index=index, entry=entry), now
+            )
+        watcher._on_app_event(
+            self.make_event(now, "run_start", instance_id="i1", count=3), now
+        )
+        self.assertIsNotNone(watcher.active)
+        self.assertEqual(
+            [task.key for task in watcher.active.tasks],
+            ["VisitFriends", "DijiangRewards", "Close"],
+        )
+
+    def test_specs_before_run_start_are_reordered_by_task_index(self):
+        """run_start 前后各有一部分 task_spec 时，合并后仍按任务序号排列。"""
+        watcher = self.make_watcher()
+        now = datetime.now().replace(microsecond=0)
+        for index, entry in [(2, "Close"), (0, "VisitFriends")]:
+            watcher._on_app_event(
+                self.make_event(now, "task_spec", index=index, entry=entry), now
+            )
+        watcher._on_app_event(
+            self.make_event(now, "run_start", instance_id="i1", count=3), now
+        )
+        self.assertIsNotNone(watcher.pending_start)
+        watcher._on_app_event(
+            self.make_event(
+                now, "task_spec", index=1, entry="DijiangRewards"
+            ),
+            now,
+        )
+        self.assertIsNotNone(watcher.active)
+        self.assertEqual(
+            [task.key for task in watcher.active.tasks],
+            ["VisitFriends", "DijiangRewards", "Close"],
+        )
+
+
+class TestCoreLogRotation(MaaEndWatcherFixture):
+    """maafw.log 轮转时，旧文件末尾的任务终态事件不能丢。"""
+
+    def test_succeeded_before_rotation_is_kept(self):
+        watcher = self.make_watcher()
+        entries = ["VisitFriendsMain", "CloseGamePlayCover"]
+        lines, ts = self.start_lines(entries)
+        self.app_log(lines)
+        watcher.tick(datetime.now())
+        self.assertIsNotNone(watcher.active)
+
+        core = self.logs / "maafw.log"
+        core.write_text(
+            core_line(ts + timedelta(seconds=1), "Tasker.Task.Starting", 1, entries[0])
+            + "\n",
+            encoding="utf-8",
+        )
+        watcher.tick(datetime.now())
+        visit = watcher.active.tasks[0]
+        self.assertEqual(visit.state, "running")
+
+        # 完成事件刚写进旧文件，日志就被 rename 轮转，再起新文件。
+        with core.open("a", encoding="utf-8") as fh:
+            fh.write(
+                core_line(
+                    ts + timedelta(seconds=2), "Tasker.Task.Succeeded", 1, entries[0]
+                )
+                + "\n"
+            )
+        core.rename(self.logs / "maafw.bak.log")
+        self.core_log(
+            [
+                core_line(
+                    ts + timedelta(seconds=3), "Tasker.Task.Starting", 2, entries[1]
+                )
+            ]
+        )
+        watcher.tick(datetime.now())
+        self.assertEqual(visit.state, "completed")
+        self.assertEqual(watcher.active.tasks[1].state, "running")
+
+
+class TestScheduleChange(MaaEndWatcherFixture):
+    """改定时后，新加且今天已经过去的时段不应补发“未检测到运行”。"""
+
+    def test_new_past_slot_is_ignored(self):
+        watcher = self.make_watcher()
+        watcher.state["schedule_times"] = ["13:56"]
+        watcher.schedule = [(12, 32)]
+        now = datetime(2026, 12, 13, 18, 43)
+        watcher._sync_schedule_times(now)
+        self.assertEqual(
+            watcher.state["handled_slots"].get("2026-12-13T12:32"), "ignored"
+        )
+        self.assertEqual(watcher.state["schedule_times"], ["12:32"])
+
+    def test_new_future_slot_is_not_ignored(self):
+        watcher = self.make_watcher()
+        watcher.state["schedule_times"] = ["12:32"]
+        watcher.schedule = [(19, 3)]
+        now = datetime(2026, 12, 13, 18, 43)
+        watcher._sync_schedule_times(now)
+        self.assertNotIn("2026-12-13T19:03", watcher.state["handled_slots"])
+        self.assertEqual(watcher.state["schedule_times"], ["19:03"])
+
+    def test_unchanged_schedule_does_not_ignore(self):
+        watcher = self.make_watcher()
+        watcher.state["schedule_times"] = ["12:32"]
+        watcher.schedule = [(12, 32)]
+        now = datetime(2026, 12, 13, 18, 43)
+        watcher._sync_schedule_times(now)
+        self.assertNotIn("2026-12-13T12:32", watcher.state["handled_slots"])
+
+    def test_first_run_stores_signature_without_ignoring(self):
+        watcher = self.make_watcher()
+        watcher.state.pop("schedule_times", None)
+        watcher.schedule = [(12, 32)]
+        now = datetime(2026, 12, 13, 18, 43)
+        watcher._sync_schedule_times(now)
+        self.assertEqual(watcher.state["schedule_times"], ["12:32"])
+        self.assertNotIn("2026-12-13T12:32", watcher.state["handled_slots"])
 
 
 if __name__ == "__main__":

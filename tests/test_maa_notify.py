@@ -6,6 +6,7 @@
     PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 """
 
+import gzip
 import json
 import plistlib
 import shutil
@@ -570,6 +571,23 @@ class TestReportAndCard(unittest.TestCase):
         self.assertEqual(mn.fmt_duration(2304), "38m24s")
         self.assertEqual(mn.fmt_duration(3960), "1h06m")
 
+    def test_zero_duration_is_shown(self):
+        """0 秒任务（如协议空间按周期跳过）也要显示耗时，不能静默省略。"""
+        run = mn.Run.create(
+            "2026-11-23T07:02", dt("2026-11-23 07:02"), expected_fight_twice()
+        )
+        for index, task in enumerate(run.tasks):
+            task.begin(dt("2026-11-23 07:02"))
+            task.complete(
+                dt("2026-11-23 07:02") if index == 0 else dt("2026-11-23 07:03")
+            )
+        run.end_time = dt("2026-11-23 07:40")
+        run.status = "success"
+        report = mn.build_report(run, self.cfg())
+        self.assertIn("0s", mn.build_text_report(report))
+        payload = mn.build_feishu_payload(report, self.cfg())
+        self.assertIn("0s", payload["card"]["elements"][0]["text"]["content"])
+
 
 class TestAutoStartWindow(unittest.TestCase):
     def test_auto_start_due(self):
@@ -1030,3 +1048,130 @@ class TestWatcherWake(unittest.TestCase):
         self.assertTrue(watcher.awake_capped)
         watcher._check_wake(dt("2026-11-24 07:01:20"))
         self.assertEqual(watcher.keeper.starts, 0)
+
+
+class TestGuiTailRotation(unittest.TestCase):
+    def test_rotation_drains_unread_tail(self):
+        """轮转（rename 成 .bak + 新文件）时不能丢掉旧文件末尾没读的部分。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "maafw.log"
+            path.write_text("a\nb\n", encoding="utf-8")
+            tail = mn.GuiTail(path)
+            self.assertEqual(tail.read_new(), ["a", "b"])
+            # 追加两条但还没读，日志就轮转了
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write("c\n")
+            path.rename(Path(tmp) / "maafw.bak.log")
+            path.write_text("d\n", encoding="utf-8")
+            self.assertEqual(tail.read_new(), ["c", "d"])
+
+    def test_truncate_resets_from_start(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "gui.log"
+            path.write_text("a\nb\n", encoding="utf-8")
+            tail = mn.GuiTail(path)
+            self.assertEqual(tail.read_new(), ["a", "b"])
+            path.write_text("c\n", encoding="utf-8")
+            self.assertEqual(tail.read_new(), ["c"])
+
+    def test_truncate_recovers_tail_from_backup(self):
+        """原地截断时从 .bak.*.log.gz 补回 last_ts 之后、live 文件里已被截掉的行。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "maafw.log"
+            path.write_text(
+                "[2026-12-14 12:53:32.000][INF] a\n"
+                "[2026-12-14 12:53:33.000][INF] b\n",
+                encoding="utf-8",
+            )
+            tail = mn.GuiTail(path)
+            self.assertEqual(len(tail.read_new()), 2)
+            # 轮转备份：b 已读过，done 是截断前最后一条、没读到
+            backup = Path(tmp) / "maafw.bak.2026.12.14-12.53.34.319.log.gz"
+            with gzip.open(backup, "wt", encoding="utf-8") as fh:
+                fh.write("[2026-12-14 12:53:33.000][INF] b\n")
+                fh.write("[2026-12-14 12:53:34.318][INF] done\n")
+            # live 文件被原地截断后重新写入
+            path.write_text("[2026-12-14 12:53:35.000][INF] next\n", encoding="utf-8")
+            self.assertEqual(
+                tail.read_new(),
+                [
+                    # 同毫秒的 b 也会被补读（重复行由事件去重兜底），
+                    # 这样 12:37:43.915 的信用点购物完成事件才不会丢。
+                    "[2026-12-14 12:53:33.000][INF] b",
+                    "[2026-12-14 12:53:34.318][INF] done",
+                    "[2026-12-14 12:53:35.000][INF] next",
+                ],
+            )
+
+    def test_truncate_recovers_same_timestamp_lines(self):
+        """与 last_ts 同毫秒的事件（信用点购物完成事件）不能被过滤掉。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "maafw.log"
+            path.write_text(
+                "[2026-12-15 12:37:43.915][INF] task end: CreditShoppingMain\n",
+                encoding="utf-8",
+            )
+            tail = mn.GuiTail(path)
+            self.assertEqual(
+                tail.read_new(),
+                ["[2026-12-15 12:37:43.915][INF] task end: CreditShoppingMain"],
+            )
+            backup = Path(tmp) / "maafw.bak.2026.12.15-12.37.43.916.log.gz"
+            with gzip.open(backup, "wt", encoding="utf-8") as fh:
+                fh.write(
+                    "[2026-12-15 12:37:43.915][INF] task end: CreditShoppingMain\n"
+                )
+                fh.write(
+                    "[2026-12-15 12:37:43.915][INF] !!!OnEventNotify!!! "
+                    "Tasker.Task.Succeeded CreditShoppingMain\n"
+                )
+            path.write_text(
+                "[2026-12-15 12:37:44.000][INF] next\n", encoding="utf-8"
+            )
+            self.assertIn(
+                "[2026-12-15 12:37:43.915][INF] !!!OnEventNotify!!! "
+                "Tasker.Task.Succeeded CreditShoppingMain",
+                tail.read_new(),
+            )
+
+    def test_truncate_survives_partial_gzip_backup(self):
+        """轮转时 .gz 备份可能还没写完，补读失败不能把 watcher 打挂。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "maafw.log"
+            path.write_text(
+                "[2026-12-15 12:00:00.000][INF] a\n"
+                "[2026-12-15 12:00:00.100][INF] b\n",
+                encoding="utf-8",
+            )
+            tail = mn.GuiTail(path)
+            self.assertEqual(len(tail.read_new()), 2)
+            backup = Path(tmp) / "maafw.bak.2026.12.15-12.00.01.log.gz"
+            with gzip.open(backup, "wt", encoding="utf-8") as fh:
+                fh.write("[2026-12-15 12:00:01.000][INF] done\n")
+            data = backup.read_bytes()
+            backup.write_bytes(data[:-5])
+            path.write_text("[2026-12-15 12:00:02.000][INF] next\n", encoding="utf-8")
+            self.assertEqual(
+                tail.read_new(), ["[2026-12-15 12:00:02.000][INF] next"]
+            )
+
+    def test_seek_end_ignores_existing_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "gui.log"
+            path.write_text("old\n", encoding="utf-8")
+            tail = mn.GuiTail(path)
+            tail.seek_end()
+            self.assertEqual(tail.read_new(), [])
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write("new\n")
+            self.assertEqual(tail.read_new(), ["new"])
+
+    def test_restored_ident_mismatch_reads_from_start(self):
+        """watcher 重启后从 state 恢复的 ident 已过期、又没有旧 fd 时，从头读。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "maafw.log"
+            path.write_text("a\n", encoding="utf-8")
+            tail = mn.GuiTail(path)
+            tail.ident = (0, 0)
+            tail.offset = 100
+            self.assertEqual(tail.read_new(), ["a"])
