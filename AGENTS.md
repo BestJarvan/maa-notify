@@ -1,6 +1,7 @@
 # AGENTS.md — MaaNotify 项目上下文
 
-> 给新的 DSH 会话 / 协作者：先读这一页，再按需读 `README.md` 和 `docs/`。
+> 给新的 DSH 会话 / 协作者：先读这一页，再按需读 `README.md`、
+> `README-DEVELOPMENT.md` 和 `docs/`。
 > 本文件是**项目地图与约定**，不是用户手册；用户文档以 README 为准。
 >
 > DSH 的新会话会自动加载仓库根目录的 `AGENTS.md`（`dsh-agent-instructions`，
@@ -372,7 +373,8 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 
 | 文档 | 内容 |
 |---|---|
-| `README.md` | 用户手册、功能、配置、FAQ、发布流程 |
+| `README.md` | 用户手册、功能、配置、FAQ |
+| `README-DEVELOPMENT.md` | 开发与维护手册（环境、测试、构建、发布、配置维护） |
 | `CHANGELOG.md` | 版本历史、升级说明 |
 | `docs/versioning.md` | 版本管理规则（升位、发布流程、Sparkle 版本号） |
 | `CONTRIBUTING.md` | 单人维护 / PR 规则 |
@@ -388,7 +390,7 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 
 ```bash
 # 1. 改 VERSION（例如 1.2.1 → 1.2.2）
-# 2. 更新 README / AGENTS 中受影响的说明
+# 2. 更新 README / README-DEVELOPMENT / AGENTS 中受影响的说明
 # 3. 打包
 ./menuapp/package.sh
 # 产物：dist/MaaNotify-<版本>.zip|dmg、MaaNotify-<版本>-sparkle.zip 及 .sha256
@@ -406,7 +408,7 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 
 1. `pwd` + `git status --short`：确认在 `/Users/jarvan/git/maa-notify`，并了解
    当前未提交改动（见第 10 节）；
-2. 读本文件 + `README.md` 的相关章节；需要细节再读 `docs/`；
+2. 读本文件 + `README.md` / `README-DEVELOPMENT.md` 的相关章节；需要细节再读 `docs/`；
 3. 跑测试拿基线；真实日志测试失败先核对是否轮转导致；
 4. 改动前先确认是否有正在进行的 WIP，避免覆盖；
 5. 新增配置键 / 命令 / 自动操作时，按第 8 节同步所有入口；
