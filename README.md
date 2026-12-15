@@ -6,732 +6,310 @@
 
 # MaaNotify
 
-**人不在电脑前，也能知道 MAA 任务跑得怎么样。**<br>
-到点拉起 MAA、结束后退出、逐任务判断结果，并推送到手机。
+**让 MAA 在 Mac 上按计划运行，并把结果发到你的手机。**
 
 <p>
   <img alt="macOS" src="https://img.shields.io/badge/macOS-13%2B-111111?logo=apple&logoColor=white">
   <img alt="版本" src="https://img.shields.io/badge/版本-1.2.4-2ea44f">
   <img alt="License" src="https://img.shields.io/badge/License-MIT-blue">
   <a href="https://github.com/BestJarvan/maa-notify/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/BestJarvan/maa-notify?label=release"></a>
-  <a href="https://github.com/BestJarvan/maa-notify/actions/workflows/pr-review.yml"><img alt="PR 审核" src="https://github.com/BestJarvan/maa-notify/actions/workflows/pr-review.yml/badge.svg?branch=main"></a>
 </p>
 
 <p>
-  <a href="#快速开始">快速开始</a> ·
-  <a href="#功能">功能</a> ·
-  <a href="#消息机器人">消息机器人</a> ·
-  <a href="#常见问题">常见问题</a> ·
-  <a href="#开发与维护">开发与维护</a>
+  <a href="#三分钟开始使用">三分钟开始使用</a> ·
+  <a href="#配置消息推送可选">消息推送</a> ·
+  <a href="#使用终末地maaend">终末地</a> ·
+  <a href="#遇到问题">遇到问题</a>
 </p>
 
 </div>
 
 ---
 
-> **只读 MAA 日志，不需要给 Python 开“完全磁盘访问权限”。**<br>
-> 只有你主动开启“自动启停 MAA”或“更新后自动重启”时，MaaNotify 才会操作 MAA。
+## MaaNotify 是什么
 
-## 为什么需要 MaaNotify
+MaaNotify 是一个运行在 macOS 菜单栏里的小工具。它读取 MAA（明日方舟助手）的运行日志，告诉你每个任务是否成功；也可以在指定时间拉起 MAA、运行结束后退出，并把结果推送到手机。
 
-MAA 可以自己按计划跑，但人不在电脑前时，经常遇到这些问题：
+它不会代替 MAA 执行任务，也不是云端托管服务。MAA 仍然负责具体的任务和应用内设置，MaaNotify 负责“定时启动、观察结果、提醒你”。
 
-- 到点了，MAA 没有启动；
-- 任务跑完了，不知道结果；
-- 某个任务失败了，还要远程连回 Mac 看日志；
-- 跑完后 MAA 一直挂着，还要手动退出。
+支持：
 
-MaaNotify 补的是这一段：
+- MAA；
+- 终末地助手 MaaEnd / MXU；
+- 飞书 / Lark、钉钉、企业微信、Bark 和通用 Webhook；
+- MAA 版本变化和资源更新提醒；
+- 屏幕唤醒和运行期间防止显示器睡眠。
 
-- 按设定时间由 App 拉起 MAA（可选）；
-- 任务结束后自动退出 MAA（可选）；
-- 读取 MAA 日志，逐任务判断成功、失败、重试恢复；
-- 把失败任务和失败原因整理出来；
-- 通过飞书、钉钉、企业微信等机器人推送到手机。
+默认情况下，MaaNotify 只读日志，不会启动、退出或重启 MAA。所有自动操作都需要你在设置中主动打开。
 
-适合这些场景：
+## 使用前确认
 
-- 外出、上班时，MAA 在 Mac 上按计划执行；
-- 想第一时间知道有没有任务失败；
-- 不想为了看结果专门开远程桌面回电脑；
-- Mac 长期挂机、MAA 一直开着：自动退出 + 下次任务前启动，会让 MAA 重新走启动时的更新检查，避免长期不重启一直不触发自动更新。
+请先确认：
 
-> MaaNotify 不是云控，不会绕过 MAA 的本地计划。它做的是本地定时拉起、监控和通知。<br>
-> Mac 在任务时间需要保持唤醒；睡眠唤醒尚未实现。
+- Mac 系统为 macOS 13 或更高版本；
+- MAA 或 MaaEnd 已经安装，并且你单独运行过一次；
+- Mac 在任务时间不能进入系统睡眠。锁屏可以运行，但“睡眠唤醒”目前不支持；
+- 如果任务需要截图或识别，显示器不能处于睡眠状态。MaaNotify 可以帮助唤醒显示器，但不会替你解锁 Mac；
+- MAA 的定时任务仍然由 MAA 自己管理，除非你在 MaaNotify 里明确启用自动启停。
 
-## 功能
+## 三分钟开始使用
 
-| 能力 | 说明 |
-|---|---|
-| 逐任务结果 | 成功、失败、重试后恢复、未执行、超时、取消 |
-| 失败原因 | 尽量从 `asst.log` 中提取，例如关卡识别失败 |
-| 菜单栏常驻 | 当前状态、上次结果、监控定时 |
-| 终末地 | 监控 MaaEnd（MXU）运行，可与 MAA 单开或同时监控 |
-| 消息机器人 | 飞书 / Lark、通用 Webhook、Bark、钉钉、企业微信 |
-| 更新提醒 | MAA 版本变化、发现新资源版本时各推送一次 |
-| 更新后重启 MAA | 检测到 MAA 新版本后，在空闲时自动重启 MAA（不提供手动按钮） |
-| 自动更新 | 内置 Sparkle：每天检查、自动下载并安装 MaaNotify 新版本，也可手动检查 |
-| MaaEnd 自动更新 | 发现 MXU 已下载的新版 DMG 时，空闲自动整包替换（可关闭） |
-| 消息可选 | 不填机器人也能监控，只是不发送通知 |
-| 自动启停 MAA | 任务前启动、结束后退出，可设置提前量和退出延迟 |
-| 屏幕唤醒 | 到点前唤醒显示器、运行期间保持唤醒，避免显示器睡眠/黑屏导致任务失败 |
-| 登录自启 | 开机登录桌面后自动运行 MaaNotify |
-| 目录可修改 | 默认 MAA Data 目录，可手动改路径或重新选择 |
-| 本地优先 | Webhook 和配置只保存在本机，不上传 |
+### 1. 下载并安装
 
-## 快速开始
+打开 [最新版本下载页](https://github.com/BestJarvan/maa-notify/releases/latest)，下载带有 `.dmg` 的文件，例如 `MaaNotify-1.2.4.dmg`。
 
-### 方式一：DMG（推荐）
+1. 双击打开 DMG；
+2. 双击里面的“安装.command”；
+3. 如果 macOS 提示“无法验证开发者”，请右键“安装.command”并选择“打开”，或到“系统设置 → 隐私与安全性”允许本次打开；
+4. 安装完成后，查看屏幕右上角菜单栏，找到 MaaNotify 图标。
 
-1. 打开 [Releases](https://github.com/BestJarvan/maa-notify/releases/latest)，下载 `MaaNotify-1.2.4.dmg`
-2. 双击挂载 DMG
-3. 双击 `安装.command`
-4. 按提示完成安装，菜单栏会出现 MaaNotify 图标
+MaaNotify 没有 Apple 开发者签名和公证，因此第一次安装时出现安全提示是正常的。
 
-> 当前没有 Apple 开发者签名和公证。从浏览器下载后，macOS 可能提示“无法验证开发者”，右键“打开”或在“系统设置 → 隐私与安全性”里允许一次即可。
+也可以下载 ZIP，解压后双击文件夹里的“安装.command”。不需要打开终端，也不需要安装 Python 或 Xcode。
 
-### 方式二：ZIP
+### 2. 第一次打开时选择 MAA 目录
 
-下载 `MaaNotify-1.2.4.zip`，解压后运行：
+第一次启动会弹出目录选择框，请选择 **MAA 的 Data 目录**，不要选择 `/Applications/MAA.app` 本身。
 
-```bash
-cd MaaNotify-1.2.4
-./install_menuapp.sh
-```
-
-### 首次配置
-
-第一次打开会要求选择 MAA 的 Data 目录，默认位置是：
+一般默认目录是：
 
 ```text
 ~/Library/Containers/com.hguandl.MeoAsstMac/Data
 ```
 
-确认目录后：
+在目录选择框中：
 
-1. 打开设置窗口；
-2. 需要推送时填写消息机器人 Webhook；
-3. 不需要推送可以留空，直接关闭；
-4. 在“定时与自动启停”里确认监控时间；
-5. 点“保存并应用”。
+1. 按 `Command + Shift + G`；
+2. 粘贴上面的路径并回车；
+3. 点击“使用此目录”。
 
-Webhook 默认固定显示 10 个圆点，点小眼睛或字段本身可以查看/编辑完整内容。
+如果你安装 MAA 时修改过数据目录，请选择实际使用的 Data 目录。MaaNotify 只读取你选择的目录，不需要给 Python 或终端开启“完全磁盘访问权限”。
 
-## 消息机器人
+### 3. 先保持默认设置测试
 
-| 类型 | 说明 |
-|---|---|
-| 飞书 / Lark | 交互卡片，支持签名和关键词 |
-| 通用 Webhook | POST JSON，包含 `title`、`content`、`status`、`slot`、`report`；更新提醒带 `status=update`、`kind`、`version`、`update` |
-| Bark | 使用 Bark `/push` 接口 |
-| 钉钉 | Markdown 消息，支持加签 |
-| 企业微信 | Markdown 消息 |
+打开菜单栏图标，进入“设置…”：
 
-机器人是**可选**的：
+1. 确认 MAA 已启用；
+2. 确认能看到 MAA 的目录和定时；
+3. 暂时不要打开“到点前自动拉起”或“运行结束后自动退出”；
+4. 点击“保存并应用”；
+5. 手动运行一次 MAA，确认菜单栏中的状态和上次运行结果会更新。
 
-- 不填：正常监控、菜单状态、历史记录都可用；
-- 填了：在任务结束、漏跑、MAA 版本变化或发现新资源版本时发送通知；
-- 同一个 MAA 版本或资源版本只推送一次；
-- 不需要推送时，留空即可。
+这一步只验证日志读取是否正常，不会改变 MAA 的运行方式。
 
-更新提醒的识别方式：
+### 4. 需要时再开启自动启停
 
-- **资源更新**：`gui.log` 出现 `发现新资源版本：...`；
-- **MAA 版本更新**：`asst.log` 的 `Version v6.x.x` 发生变化。
+进入“设置… → 通用设置”：
 
-如果不想收更新提醒，在 `config.json` 的 `notify` 中设置：
+- “到点前自动拉起”：MaaNotify 会在任务时间前启动已安装的 MAA；
+- “运行结束后自动退出”：本次任务完成并发送报告后，等待设定秒数再退出 MAA；
+- “提前几分钟拉起”：默认提前 5 分钟；
+- “报告发送后多少秒退出”：默认等待 60 秒。
 
-```json
-"notify_on_update": false
-```
+第一次使用建议只打开一个开关，观察一天后再打开另一个。自动操作默认关闭，避免误操作正在运行的任务。
 
-### 更新后重启 MAA
+## 设置定时
 
-MAA 用 Sparkle 下载更新，**新版本要等 MAA 重启后才会生效**。MaaNotify 检测到
-`gui.log` 里的「发现新版本」后，可以自动在空闲时重启 MAA：
+MAA 的定时有两种来源：
 
-```json
-"policy": {
-  "auto_restart_maa_on_update": true,
-  "auto_restart_delay_seconds": 120
-}
-```
+- **读取 MAA 自己的定时**：MaaNotify 可以显示 MAA 当前的定时，并按它进行监控；
+- **由 MaaNotify 管理定时**：在 MAA 页面添加时间，再点击“写入 MAA 定时…”，工具会把时间写回 MAA。
 
-- `auto_restart_maa_on_update`：默认 `false`，不会悄悄操作 MAA；设置窗口的
-  「自动启停」里也有开关；
-- `auto_restart_delay_seconds`：检测到更新后先等多久再重启，默认 120 秒，
-  给 Sparkle 留出下载时间；
-- 自动重启**只会在没有任务运行时执行**，有运行就等它结束；
-- 如果已开启「运行结束后自动退出」，不再额外自动重启：那次退出 + 下次启动就会应用更新；
-- 它看不到“在 MAA 里手动点的、MaaNotify 没跟到”的任务，这类情况请手动重启；
-- 如果 MAA 已经退出，不会为了更新专门启动它，下次启动时 Sparkle 会自行安装；
-- 重启结果写入 `state.json` 的 `last_maa_restart`，可在日志里看到。
+通常不需要手动编辑配置文件。设置时间后点击“保存并应用”，再按页面提示同步即可。
 
-MaaNotify 不提供手动「重启 MAA」按钮；需要手动重启时，直接退出并重新打开 MAA 即可。
+注意：MaaNotify 只能在 Mac 处于唤醒状态时工作。合盖、系统睡眠或电量策略可能导致任务不启动。
 
-> 更新提醒卡片里会写明「需要重启 MAA」，并提示当前是否已开启自动重启。
+## 配置消息推送（可选）
 
-## 自动更新
+不配置机器人也能使用：菜单栏状态、运行结果和历史记录仍然有效，只是不会发消息。
 
-MaaNotify 内置 [Sparkle](https://sparkle-project.org/)（和 MAA 用的同一套更新框架），
-默认每天检查一次新版本，发现后自动下载、安装并重启，不需要手动下载 DMG。
+### 常用配置流程
 
-- 左键菜单栏图标 → 面板「设置…」下方的「检查更新…」；
-- 右键菜单栏图标 →「检查更新…」；
-- 设置窗口右上角「检查更新」按钮，或 通用设置 →「软件更新」；
-- 更新只替换 `MaaNotify.app`，配置、书签、`state.json`、历史记录都在
-  App Support 里，不会丢失；
-- App 包内的 `maa_notify.py` 会在下次启动时自动同步到 App Support，
-  Python 运行时也一起更新；
-- 更新包用 EdDSA 签名校验，签名不匹配会被拒绝。
-
-> **首次升级注意**：1.2.0 及更早版本没有内置更新器，需要手动安装一次带 Sparkle 的
-> 版本（1.2.1+）。之后就能自动更新。
->
-> 自动更新依赖 GitHub Release 里的 `appcast.xml` 资产，访问地址是
-> `https://github.com/BestJarvan/maa-notify/releases/latest/download/appcast.xml`。
+1. 在飞书、钉钉、企业微信、Bark 等服务中创建机器人，复制 Webhook 地址；
+2. 打开“设置… → 通用设置”；
+3. 选择机器人类型，粘贴 Webhook；
+4. 点击“发送测试消息”；
+5. 确认手机收到测试消息后，点击“保存并应用”。
 
-### 本地验证自动更新（不安装）
-
-不想覆盖正在用的 MaaNotify，也可以验证整条 Sparkle 链路：
+支持的类型：
 
-```bash
-./scripts/test-sparkle-update.sh
-```
+| 类型 | 适合谁 |
+| --- | --- |
+| 飞书 / Lark | 希望收到卡片样式结果的人；支持关键词和签名 |
+| 钉钉 | 使用钉钉群机器人；支持加签 |
+| 企业微信 | 使用企业微信群机器人 |
+| Bark | 使用 iPhone Bark 接收推送 |
+| 通用 Webhook | 需要接入自己的服务或自动化平台 |
 
-脚本会：
+Webhook、密钥和配置只保存在本机，不会上传到 MaaNotify。Webhook 输入框默认会隐藏内容，点击小眼睛即可查看或修改。
 
-1. 用当前代码构建 1.2.0 和 1.2.1 两个测试 App；
-2. 生成一次性的测试 EdDSA key（不碰正式私钥）；
-3. 给 1.2.1 生成本地 appcast，并在 127.0.0.1 起临时 HTTP 服务；
-4. 用 1.2.0 启动（独立 bundle id、临时 App Support），等待它自动升级到 1.2.1；
-5. 用完清理临时目录，**不会替换 `~/Applications/MaaNotify.app`**。
+默认会推送成功、部分失败、漏跑和更新提醒。想关闭某类消息时，再编辑本机配置中的对应选项；普通用户一般不需要改这些内容。
 
-成功时输出：
+## 菜单栏里能看到什么
 
-```text
-更新后版本：1.2.1（期望 1.2.1）
-✅ 自动更新验证通过：下载 → EdDSA 校验 → 替换 App → 重启
-```
+打开 MaaNotify 菜单栏面板，可以看到：
 
-排查时用 `KEEP=1 ./scripts/test-sparkle-update.sh` 保留临时目录。需要
-`swiftc`（Xcode Command Line Tools）和 `python3`；本地 feed 不依赖外网。
-
-### 维护者：更新签名
+- MAA 或 MaaEnd 当前是否正在运行；
+- 当前监控的定时；
+- 最近一次运行结果；
+- 是否出现错误；
+- “设置…”和“检查更新…”入口。
 
-自动更新只需要一个 EdDSA 密钥对。**公钥已经写进 `menuapp/Info.plist`，
-不要重新生成**；只需要把对应的私钥保存为 GitHub Secret：
+任务报告会区分成功、失败、重试后恢复、未执行、超时和取消。失败原因会尽量从 MAA 日志中提取，具体内容取决于 MAA 实际写入的日志。
 
-- 名称：`SPARKLE_ED_PRIVATE_KEY`
-- 值：私钥文件内容（base64 字符串，一次生成、长期复用）
-- 位置：GitHub 仓库 → Settings → Secrets and variables → Actions
+## 使用终末地（MaaEnd）
 
-发布时 CI 会下载 Sparkle 2.10.1 工具，为 `MaaNotify-<版本>-sparkle.zip`
-生成签名和 `appcast.xml`。
-
-只有在密钥泄露或轮换时才运行：
-
-```bash
-swift scripts/generate-sparkle-key.swift
-```
+MaaNotify 可以单独监控 MaaEnd，也可以和 MAA 同时监控。
 
-轮换需要按 Sparkle 的 key rotation 规则保留旧 key 做过渡，否则老用户会收不到更新。
-
-本地生成 appcast（需要 Sparkle 发行版的 `bin/`）：
-
-```bash
-SPARKLE_BIN=/path/to/Sparkle/bin \
-SPARKLE_KEY_FILE=/path/to/private-key \
-./scripts/make-appcast.sh 1.2.4
-```
-
-如果仓库没有配置 `SPARKLE_ED_PRIVATE_KEY`，发布仍会继续，但不会上传
-`appcast.xml` 和 Sparkle 更新包，这一版只能手动下载——CI 会打 warning。
-
-## 终末地（MaaEnd）
-
-除了 MAA，也可以监控终末地助手 **MaaEnd**（MaaFramework + MXU，v3.4.0 实测）。它和 MAA 可以单开，也可以同时监控。
-
-`config.json`：
-
-```json
-{
-  "projects": ["maa", "maaend"],
-  "maaend": {
-    "app_path": "/Applications/MaaEnd.app",
-    "instance": "全套日常",
-    "start_mode": "launch",
-    "schedule_times": ["07:05"]
-  }
-}
-```
-
-- `projects`：要监控的项目，`["maa"]`、`["maaend"]` 或两个都放；
-- `instance`：MXU 里的实例名（设置里能看到，例如“全套日常”）；
-- `start_mode`：
-  - `launch`（默认）：到点前 `auto_start_lead_minutes` 分钟（默认 5）拉起 MaaEnd，但**不直接开始任务**；真正执行仍由 MaaEnd 的应用内定时在整点触发——和 MAA 的行为一致；
-  - `direct`：到点后 `direct_trigger_delay_seconds`（默认 65 秒）仍没有检测到应用内定时触发时，强制退出并用 `--autostart -i <实例> -q` 重开 MaaEnd，直接执行任务。**每个定时只触发一次**，状态会写入 `state-maaend.json`，watcher 重启不会重复拉起；已处理过的定时、正在运行时会跳过；锁屏不会跳过，因为 `--autostart` 不依赖 MaaEnd 的界面定时器。适合定时同步不可靠的场景；
-  - `monitor`：完全不拉起，适合 MaaEnd 常驻/开机自启的场景。
-- `schedule_times`：MaaNotify 的定时（漏跑提醒、屏幕唤醒、提前量都以它为准）。
-  修改定时后，如果新加的时间今天已经过去，watcher 会直接把它标成已忽略，
-  不会补发“未检测到运行”；第二天按新时间正常跑。
-
-> 手动在 MaaEnd 里开始的运行默认不推送；把 `policy.notify_manual_runs` 设为 `true` 后，任意实例的手动运行也会生成报告（`MXU_KILLPROC` 这类内部任务不会出现在报告里）。
->
-> `launch` 模式必须把定时同步到 MaaEnd，否则应用被提前打开后不会自己开始任务。设置里点“同步到 MaaEnd…”会自动退出 MaaEnd、写入实例的“定时执行”策略、再重新打开；也可以命令行：
->
-> ```bash
-> python3 maa_notify.py --config config.json sync-maaend-schedule \
->   --times "07:05,19:05" --instance "全套日常" --restart
-> ```
->
-> 同步会覆盖名为 `MaaNotify` 的那条策略，保留其他策略。
-
-日志只读自：
-
-```text
-~/Library/Application Support/MXU/debug/
-```
-
-这个目录不是沙盒容器，Python 不需要“完全磁盘访问权限”。
-
-终末地同样有屏幕唤醒/防睡眠：到点前自动亮屏，运行期间保持唤醒；锁屏但不睡眠时也能正常工作。新增的 `wake` / `doctor` 命令对两个项目都生效。
-
-> **临时兜底**：MaaEnd 的“关闭游戏（PlayCover）”不会真正结束游戏进程。MaaNotify 在该任务报告完成后会再确认一次进程，仍在运行就强制结束，并在推送里注明。这是上游修复前的兜底，细节和删除清单见 [docs/maaend-upstream-workarounds.md](docs/maaend-upstream-workarounds.md)。
-
-### 自动安装 MaaEnd 新版
-
-MXU（MaaEnd 的 GUI）自己只会把新版 DMG 下载到 `~/Library/Application Support/MXU/cache/`，macOS 上无法原地替换签名包，需要手动拖进 `/Applications`。MaaNotify 可以接管这一步：
-
-```json
-"maaend": {
-  "auto_install_update": true,
-  "update_relaunch": true,
-  "update_cache_dir": "~/Library/Application Support/MXU/cache",
-  "update_check_seconds": 600
-}
-```
-
-- `auto_install_update` 默认关闭，需要显式改成 `true`；
-- 监控循环发现缓存里有比已装版本新的 DMG，且当前没有正在跟踪的运行 → 挂载 DMG、备份旧包（`MaaEnd.app.bak`）、`ditto` 覆盖、重新启动；失败自动回滚；
-- 也可以手动：`python3 maa_notify.py maaend-update --check`，去掉 `--check` 就安装；
-- 只处理 MXU 已经下载好的包，不会替你联网查新版本；细节见 [docs/maaend-app-update.md](docs/maaend-app-update.md)。
-
-当前限制：
-
-- 每个项目只监控一个实例；
-- 不提供失败截图，也没有“理智”字段；
-- 锁屏不影响运行，程序只负责让显示器不睡；
-- 菜单栏 App 已支持双项目开关、实例选择和面板分项目显示。
-
-```bash
-python3 maa_notify.py --config config.json status
-python3 maa_notify.py --config config.json doctor
-python3 maa_notify.py --config config.json replay --project maaend \
-  --date 2026-12-03 --from "2026-12-03 07:04" --to "2026-12-03 08:10"
-```
-
-## 工作方式
-
-```text
-MAA.app
-  ├─ gui.log
-  ├─ asst.log
-  └─ asst.bak.log
-          │
-          ▼
-  用户授权 Data 目录
-          │
-          ▼
-  MaaNotify.app
-  ├─ 镜像日志到 ~/Library/Application Support/MaaNotify/feed/
-  ├─ 启动/守护 Python watcher
-  └─ 菜单栏 + 设置窗口
-          │
-          ▼
-  maa_notify.py
-  ├─ 解析日志
-  ├─ 任务状态机
-  └─ 消息机器人
-```
-
-MaaNotify 通过系统文件选择框获得 MAA Data 目录的访问权限，再把日志镜像到自己的目录。Python 只读镜像目录，因此不需要给 Python 单独开“完全磁盘访问权限”。
-
-## 自动启停与登录启动
-
-在设置窗口里可以开启：
-
-- 定时前自动唤醒屏幕并启动 MAA；
-- 任务结束后自动退出 MAA；
-- MAA 有新版本时，在空闲时自动重启 MAA 以应用更新；
-- 提前几分钟启动；
-- 报告发送后多少秒退出；
-- 登录时自动启动 MaaNotify。
-
-注意：
-
-- Mac 在启动时间点睡眠时不会执行；
-- 合盖、低电量或系统电源策略可能阻止唤醒；
-- 自动退出优先使用 AppleScript，失败时用 `SIGTERM` 兜底；
-- 自动重启只在空闲时执行，并会先等 `auto_restart_delay_seconds`（默认 120 秒）；
-- MAA 长期常驻时，自动退出后下次任务再启动，也会触发 MAA 启动时的更新检查。
-
-睡眠唤醒尚未实现，已放入 [TODO](#todo)。
-
-### 屏幕唤醒
-
-定时点前 60 秒会自动唤醒显示器，并在任务开始前 10 秒再唤醒一次；进入定时窗口后挂一个 `caffeinate` assertion，**一直保持到这次运行结束**（最长 `keep_awake_max_minutes`，默认 240 分钟），不会因为 `grace_minutes` 的窗口到期而在长任务中途释放。这解决的是“人不在电脑前、屏幕黑了，MAA 或 MaaEnd 截图全失败”的问题。
-
-```json
-"policy": {
-  "wake_screen": true,
-  "wake_lead_seconds": 60,
-  "wake_prestart_seconds": 10,
-  "keep_awake": true,
-  "keep_awake_max_minutes": 240
-}
-```
-
-手动检查/测试：
-
-```bash
-python3 maa_notify.py --config config.json wake
-python3 maa_notify.py --config config.json wake --test
-```
-
-注意：锁屏但不睡眠是本项目的预期场景，程序只负责唤醒并保持显示器不睡，不会尝试解锁。系统真正进入睡眠时后台进程不会执行，任何软件都唤不醒。
-
-## 常见问题
-
-### 没有收到消息
-
-- 是否填写了 Webhook；
-- Webhook 是否还是 `REPLACE_ME`；
-- 是否点了“发送测试消息”；
-- 查看日志：
-
-```bash
-tail -50 "$HOME/Library/Application Support/MaaNotify/menuapp/watcher.log"
-```
+### 基本设置
+
+打开“设置…”，启用“终末地（MaaEnd）”后：
+
+1. 选择 MXU 中已经存在的实例，例如“全套日常”；
+2. 添加 MaaNotify 要监控的时间；
+3. 选择运行方式；
+4. 点击“保存并应用”。
+
+三种运行方式的区别：
+
+| 方式 | 什么时候用 | MaaNotify 会做什么 |
+| --- | --- | --- |
+| 到点前拉起（launch） | 推荐先用这个；希望由 MaaEnd 自己的定时开始任务 | 提前打开 MaaEnd，任务仍由 MaaEnd 内的定时策略触发 |
+| 到点直接触发（direct） | MaaEnd 应用内定时不可靠，或需要锁屏时也触发 | 到点后用直接启动方式重开 MaaEnd 并开始任务；每个定时只触发一次 |
+| 只监控（monitor） | MaaEnd 已经常驻或由其他工具启动 | 不启动 MaaEnd，只读取和记录运行结果 |
+
+### launch 模式必须同步定时
+
+如果选择“到点前拉起（launch）”，添加时间后还要点击“同步到 MaaEnd…”。这会把定时写入选定实例的“定时执行”策略，并重启一次 MaaEnd。
+
+不做同步时，MaaNotify 可能会提前打开 MaaEnd，但 MaaEnd 不会在整点自动开始任务。
+
+如果你不想让 MaaNotify 修改 MaaEnd 的定时，选择“direct”或“monitor”。
+
+### MaaEnd 自动更新
+
+MaaEnd / MXU 下载好的新版 DMG 可以由 MaaNotify 自动安装，但默认关闭。开启前请确认：
+
+- MaaEnd 当前没有运行；
+- 你允许工具替换 `/Applications/MaaEnd.app`；
+- 电脑有足够的磁盘空间。
+
+自动更新会先备份旧版本，替换失败时尝试回滚。它只处理 MXU 已经下载好的 DMG，不会自行联网查找版本。
+
+## 更新 MaaNotify
+
+MaaNotify 内置自动更新：默认每天检查一次，发现新版本后自动下载、验证、安装并重启 MaaNotify。配置、目录授权、历史记录不会因为更新丢失。
+
+也可以手动检查：菜单栏图标 →“设置…”→“检查更新…”。
+
+1.2.0 及更早版本没有自动更新功能，需要从 [Releases](https://github.com/BestJarvan/maa-notify/releases/latest) 手动安装一次 1.2.1 或更高版本；之后才能使用自动更新。
+
+### MAA 更新后要不要重启
+
+MAA 的新版本有时要重启 MAA 才会生效。MaaNotify 默认不会自动重启 MAA。你可以在“通用设置”打开“MAA 有新版本时自动重启”：
+
+- 只在没有正在跟踪的任务时执行；
+- 会先等待一段时间，让 MAA 完成下载；
+- 如果已开启“运行结束后自动退出”，通常不需要再开启这一项；
+- MaaNotify 没有跟踪到的手动任务不在保护范围内。
+
+不想让 MAA 被自动操作，就保持关闭。
+
+## 屏幕唤醒和锁屏
+
+“通用设置”里的“唤醒屏幕”和“运行期间保持唤醒”默认开启：
+
+- 任务开始前会尝试唤醒显示器；
+- 运行期间防止显示器再次睡眠；
+- 锁屏但系统没有睡眠时，任务仍可运行；
+- 不会解锁 Mac；
+- Mac 已经进入系统睡眠时，后台程序不会继续执行。
+
+可以点击设置里的“测试唤醒屏幕”确认当前 Mac 的电源状态。
+
+## 遇到问题
 
 ### 菜单栏没有图标
 
-```bash
-launchctl print gui/$(id -u)/com.jarvan.maa-notify.menu
-tail -30 "$HOME/Library/Application Support/MaaNotify/menuapp/launchd.err.log"
-```
+先确认 MaaNotify 已安装到“应用程序”或用户的 `Applications` 文件夹，并重新登录一次 macOS。仍然没有图标时，可以重新运行 DMG 里的“安装.command”。
 
-### 提示重新选择目录
+### 一直提示重新选择 MAA 目录
 
-系统让 security-scoped bookmark 失效了。重新选择默认目录：
+这是 macOS 的目录授权失效了。重新打开设置，选择 MAA 的 Data 目录：
 
 ```text
 ~/Library/Containers/com.hguandl.MeoAsstMac/Data
 ```
 
-也可以在设置里手动修改路径，然后点“应用目录”。
+不要选择 `MAA.app`，也不要只选择 `debug` 文件夹。
 
-### 显示器黑屏后任务全失败
+### 菜单栏显示“没有运行结果”
 
-- 确认 `policy.wake_screen` 是 `true`；
-- 用 `python3 maa_notify.py --config config.json wake` 看当前屏幕/锁屏状态；
-- 锁屏本身不影响运行；关键是显示器不能被关掉，保活会跟随运行持续到结束（上限 `keep_awake_max_minutes`）；
-- 屏幕能亮但游戏窗口不在前台时，仍可能识别失败，建议让 MAA/MaaEnd 保持前台运行。
+请依次确认：
 
-### 自动启停不生效
+1. MAA 或 MaaEnd 确实运行过任务；
+2. 选择的目录是对应程序的 Data 目录；
+3. 在设置中启用了正确的项目；
+4. 任务期间 Mac 没有睡眠。
 
-- 确认两个自动启停开关都打开；
-- 确认启动时间点 Mac 没有睡眠；
-- 确认 MAA 路径是 `/Applications/MAA.app`；
-- 确认 MaaNotify 的 watcher 正在运行。
+### 没有收到推送
 
-## 隐私
+- 先在“通用设置”点击“发送测试消息”；
+- 确认 Webhook 没有复制多余空格；
+- 确认机器人没有被平台禁用；
+- 确认推送开关没有关闭；
+- 如果测试消息也失败，打开下面的日志文件查看最后几十行。
 
-- Webhook、secret 只保存在本机；
-- `config.json` 权限为 `600`；
-- 配置不会提交到 Git；
-- App 只获得你选择的 MAA Data 目录访问权；
-- Python 只读镜像目录；
-- 唯一外部网络请求是发送消息机器人 Webhook。
+### 显示器黑屏后任务失败
 
----
+在“通用设置”确认“唤醒屏幕”和“运行期间保持唤醒”已打开。锁屏本身不是问题，但系统睡眠、合盖和某些电源策略会阻止后台任务。MaaNotify 不会解锁 Mac，也不能从系统睡眠中唤醒电脑。
 
-# 开发与维护
+### 自动启动或自动退出没有生效
 
-## 技术栈
+- 确认对应开关已打开并点击“保存并应用”；
+- 确认设置的时间属于当前启用的项目；
+- 确认 Mac 在时间点没有睡眠；
+- MAA 的应用路径通常应为 `/Applications/MAA.app`，MaaEnd 通常应为 `/Applications/MaaEnd.app`；
+- 关闭后重新打开一次 MaaNotify，再观察菜单栏状态。
 
-| 部分 | 技术 |
-|---|---|
-| 菜单栏 App | Swift + AppKit + SwiftUI |
-| 自动更新 | Sparkle 2.10.1（vendored，EdDSA 签名） |
-| 日志解析 / 状态机 / 通知 | Python 3.9+ 标准库 |
-| 后台运行 | LaunchAgent |
-| 构建 | `swiftc`，不需要 Xcode 工程 |
-| CI | GitHub Actions，macOS runner |
+### 查看日志
 
-## 目录结构
+如果需要把问题发给维护者，请附上相关时间点和日志末尾内容。日志默认在：
 
 ```text
-maa-notify/
-├── maa_notify.py                 # 解析、状态机、通知、CLI
-├── VERSION                       # 版本号，当前 1.2.4
-├── config.example.json
-├── install_menuapp.sh            # ZIP 安装脚本
-├── 安装.command                   # DMG 双击安装入口
-├── uninstall_menuapp.sh
-├── .github/
-│   ├── CODEOWNERS                # 管理员审核规则（预留）
-│   └── workflows/
-│       ├── pr-review.yml         # PR 语法/安全/构建检查
-│       └── release.yml           # main 构建与 Release
-├── menuapp/
-│   ├── MaaNotifyMenu.swift       # 主进程、菜单栏、镜像、守护
-│   ├── MenuPanelView.swift       # 自定义状态面板
-│   ├── SettingsView.swift        # 设置窗口（MAA / 终末地 Tab + 通用设置）
-│   ├── PlayCoverLauncher.swift   # 预启动 / 关闭 PlayCover 游戏的小工具
-│   ├── Info.plist
-│   ├── AppIcon.icns               # 应用图标（M + 通知点）
-│   ├── vendor/Sparkle.framework  # 自动更新框架（随 App 分发）
-│   ├── build.sh                  # 编译 App
-│   └── package.sh                # 生成 zip + dmg + Sparkle 更新包
-├── scripts/
-│   ├── generate-sparkle-key.swift  # 一次性生成 EdDSA 密钥
-│   └── make-appcast.sh             # 生成并签名 appcast.xml
-├── tests/
-│   ├── test_maa_notify.py
-│   ├── test_maaend.py            # 终末地配置 / 日志解析
-│   ├── test_maaend_update.py     # MaaEnd 自动更新
-│   └── test_maaend_watcher.py    # 终末地运行状态机 / 多项目
-├── docs/
-│   ├── endfield-compat-plan.md   # 兼容方案与进度
-│   ├── maaend-app-update.md      # MaaEnd 自动更新说明
-│   ├── maaend-log-notes.md       # MaaEnd 日志采样笔记
-│   ├── maaend-schedule-pitfall.md      # 定时同步踩坑
-│   ├── maaend-upstream-workarounds.md  # 上游问题与临时兜底
-│   ├── maaend-verify.md          # 终末地验证清单
-│   ├── settings-tabs-plan.md     # 设置窗口改版方案
-│   └── images/readme-hero.webp
-├── AGENTS.md                     # 给新会话/协作者的项目地图与约定
-├── README.md
-├── CONTRIBUTING.md
-└── LICENSE
+~/Library/Application Support/MaaNotify/menuapp/watcher.log
 ```
 
-运行数据：
+不要把 Webhook、secret 或完整配置文件直接发到公开 issue 中。
+
+## 隐私和权限
+
+- MaaNotify 只读取你选择的 MAA Data 目录；
+- Python 读取的是 MaaNotify 自己的日志镜像，不需要“完全磁盘访问权限”；
+- Webhook、secret 和运行记录保存在本机；
+- 配置文件权限为仅当前用户可读写；
+- 只有配置了机器人时，MaaNotify 才会向对应 Webhook 发送消息；
+- MaaNotify 不修改 MAA 的文件。开启自动启停、MAA 更新后自动重启或 MaaEnd 自动更新后，才会执行对应的系统操作。
+
+## 卸载
+
+在项目目录或安装包中运行：
+
+```bash
+./uninstall_menuapp.sh
+```
+
+卸载脚本会移除 MaaNotify 应用和登录启动项。若你希望保留历史记录、配置和目录授权，请不要手动删除下面的文件夹：
 
 ```text
-~/Applications/MaaNotify.app
-~/Library/Application Support/MaaNotify/app/          # Python 运行时 + 基础配置
-~/Library/Application Support/MaaNotify/menuapp/      # 书签/设置/状态/watcher 日志
-~/Library/Application Support/MaaNotify/feed/         # 镜像日志
-~/Library/LaunchAgents/com.jarvan.maa-notify.menu.plist
+~/Library/Application Support/MaaNotify/
 ```
 
-## 本地开发
+如果确认不再需要历史记录和配置，再删除这个文件夹即可。
 
-环境：
+## 开发与维护
 
-- macOS 13+
-- Xcode Command Line Tools
-- Python 3.9+
-
-编译菜单栏 App：
-
-```bash
-cd menuapp
-./build.sh
-open build/MaaNotify.app
-```
-
-安装到本机：
-
-```bash
-./install_menuapp.sh
-```
-
-运行测试：
-
-```bash
-PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
-```
-
-当前 153 个测试，覆盖：
-
-- 同名刷理智任务映射；
-- 重试、失败、取消、超时；
-- 资源更新不触发运行开始；
-- MAA 版本 / 资源更新提醒与去重；
-- 更新后重启 MAA（dry-run、退出失败中止、SIGTERM 兜底、空闲等待）；
-- 自动启动时间窗与自动退出状态；
-- 多消息机器人 payload；
-- 定时数组；
-- 屏幕唤醒窗口、显示器状态、caffeinate 生命周期；
-- 终末地：JSONC / locale 标签 / 实例与控制器开关；
-- 终末地：任务序列解析、内部任务过滤、事件去重、失败原因、启动失败、漏跑；
-- 多项目运行时与状态隔离；
-- PlayCover 关游戏兜底（仅在上游任务报告完成后触发）；
-- 定时同步到 MaaEnd（策略创建/更新、运行中退出重开、保留其他策略）；
-- direct 模式直接触发（只触发一次、已处理/运行中跳过、锁屏照常触发、状态持久化）；
-- MaaEnd 自动更新（版本比较、缓存扫描、dry-run 不落盘）；
-- 手动运行（`policy.notify_manual_runs`，支持任意实例，过滤 `MXU_` 内部任务）；
-- 真实日志回放（本机不存在或日志已轮转时跳过）。
-
-## 打包
-
-```bash
-./menuapp/package.sh
-```
-
-产物：
-
-```text
-dist/MaaNotify-1.2.4.zip              # 完整安装包（zip 安装脚本）
-dist/MaaNotify-1.2.4.zip.sha256
-dist/MaaNotify-1.2.4.dmg              # 双击安装
-dist/MaaNotify-1.2.4.dmg.sha256
-dist/MaaNotify-1.2.4-sparkle.zip      # Sparkle 更新包（只含 .app）
-dist/MaaNotify-1.2.4-sparkle.zip.sha256
-```
-
-zip / dmg 是给人手动安装的完整包；`-sparkle.zip` 只给自动更新用：
-
-- 预构建 `MaaNotify.app`
-- `maa_notify.py`
-- `config.example.json`
-- `install_menuapp.sh`（ZIP）
-- `安装.command`（DMG）
-- `README.md`
-- `LICENSE`
-
-## 分支管理规范
-
-### 分支命名
-
-| 分支 | 用途 | 示例 |
-|---|---|---|
-| `main` | 稳定分支，只接受 PR | `main` |
-| `feat/*` | 新功能 | `feat/sleep-wake` |
-| `fix/*` | 缺陷修复 | `fix/menu-icon` |
-| `docs/*` | 文档 | `docs/readme` |
-| `chore/*` | CI、构建、杂项 | `chore/release-flow` |
-
-### 基本规则
-
-- 不直接向 `main` 提交功能代码；
-- 从最新 `main` 切分支；
-- 一个 PR 只做一件事；
-- 提交信息使用简体中文；
-- PR 标题和描述使用简体中文；
-- 合并后删除功能分支。
-
-### 提交信息
-
-```text
-feat: 增加睡眠唤醒设置
-fix: 修复 webhook 输入框抖动
-docs: 重写 README
-chore: 调整发布工作流
-```
-
-## PR 审核
-
-所有进入 `main` 的变更都必须通过 PR。
-
-### 机器人检查
-
-`.github/workflows/pr-review.yml` 会执行：
-
-| 检查 | 内容 |
-|---|---|
-| Python 语法 | `py_compile` |
-| Shell 语法 | `bash -n` |
-| plist | `plutil -lint` |
-| YAML | GitHub Actions 工作流解析 |
-| 敏感信息 | 私钥、Token、飞书 Webhook 特征扫描 |
-| 安全扫描 | CodeQL Python |
-| 构建 | Swift 编译、zip、dmg |
-| 完整性 | `hdiutil verify` |
-
-全部通过后，机器人会：
-
-- 提交 `APPROVED` 审批；
-- 打上 `机器人审核通过` 标签；
-- 留言提示仍需人工复核。
-
-失败会打上 `需要修复`。
-
-### 合并条件
-
-当前是单人维护模式：
-
-```text
-PR
-+ 机器人语法/安全检查通过
-+ 构建通过
-+ 管理员自审
-= 可以合并
-```
-
-原因是 GitHub 不允许 PR 作者审批自己的 PR。只有一个管理员账号时，无法同时满足“机器人审批”和“独立管理员审批”。
-
-如果以后增加第二个管理员/审核账号，可以开启严格模式：
-
-- 至少 1 个管理员审批；
-- Code Owner 审批；
-- 管理员也不可绕过；
-- 仍然必须通过机器人和构建检查。
-
-### 标签
-
-| 标签 | 含义 |
-|---|---|
-| `机器人审核通过` | 自动检查全部通过 |
-| `需要修复` | 自动检查失败 |
-
-## 发布流程
-
-版本号在根目录 `VERSION` 中维护：
-
-```bash
-cat VERSION
-# 1.2.4
-```
-
-PR 合并到 `main` 后，`.github/workflows/release.yml` 会：
-
-1. 检查该版本是否已发布；
-2. 运行测试；
-3. 构建 zip、dmg 和 Sparkle 更新包；
-4. 校验 dmg；
-5. 用 `SPARKLE_ED_PRIVATE_KEY` 生成签名后的 `appcast.xml`；
-6. 创建 `v$(cat VERSION)` 标签和 GitHub Release，上传上述产物。
-
-自动更新要求每次发版都递增 `VERSION`（`CFBundleVersion` 由它计算：
-`1.2.4 → 10204`）。
-
-## 更新日志
-
-版本历史与升级说明见 [CHANGELOG.md](CHANGELOG.md)，完整版本号规则见
-[docs/versioning.md](docs/versioning.md)：
-
-- 最后一位（1.2.x）：小功能迭代 / 修复；
-- 中间位（1.x.0）：新增兼容或较大功能（例如 MaaEnd 兼容）；
-- 第一位：除非维护者明确要求，否则不动。
-
-## TODO
-
-- [x] 定时前唤醒显示器、运行期间保持唤醒（每个项目独立定时；锁屏不睡眠为预期场景）
-- [ ] 从系统睡眠中唤醒（需要 `pmset` / root，暂不支持）
-- [ ] 唤醒状态常驻展示（当前只提供“测试唤醒屏幕”按钮）
-- [ ] 增加第二个管理员后开启严格 PR 审批
-
-## 贡献
-
-提交前请先阅读 [CONTRIBUTING.md](CONTRIBUTING.md)：
-
-- 提交信息、PR 标题和描述使用简体中文；
-- 一个 PR 只做一件事；
-- 功能改动补测试；
+普通用户不需要阅读开发文档。需要修改代码、运行测试、构建 App、发布版本或维护配置时，请看 [README-DEVELOPMENT.md](README-DEVELOPMENT.md)。
 
 ## License
 

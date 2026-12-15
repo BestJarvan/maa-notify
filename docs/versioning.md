@@ -1,7 +1,7 @@
 # 版本管理规则
 
 本文件是 MaaNotify 版本号与发布流程的唯一规则来源。`CHANGELOG.md` 记录历史，
-`README.md` 面向用户，`AGENTS.md` 面向协作者；三者都引用本文件。
+`README.md` 面向用户，`README-DEVELOPMENT.md` 和 `AGENTS.md` 面向开发与协作者。
 
 ## 1. 版本号怎么升
 
