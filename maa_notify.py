@@ -2358,6 +2358,9 @@ class GuiTail:
         self.partial = b""
         self.last_ts: Optional[datetime] = None
         self._fh: Optional[Any] = None
+        # 截断时轮转备份可能还在压缩/写入，补读失败后保留现场，下个 tick 继续试
+        self._pending_backup: Optional[Path] = None
+        self._pending_last_ts: Optional[datetime] = None
 
     def _close(self) -> None:
         fh, self._fh = self._fh, None
@@ -2389,6 +2392,8 @@ class GuiTail:
         self.ident = (st.st_dev, st.st_ino)
         self.partial = b""
         self.last_ts = None
+        self._pending_backup = None
+        self._pending_last_ts = None
 
     def _read_fd(self) -> bytes:
         if self._fh is None:
@@ -2433,6 +2438,9 @@ class GuiTail:
             self._close()
             self.partial = b""
             self.offset = 0
+        elif self._pending_backup is not None:
+            # 上次截断时备份还没写完（gzip 还在压缩），这次再试
+            data += self._recover_backup()
 
         if self._fh is None:
             try:
@@ -2456,8 +2464,7 @@ class GuiTail:
                 self.last_ts = ts
         return lines
 
-    def _recover_backup(self) -> bytes:
-        """截断时从最新的 .bak.* 补读 last_ts 之后的行。"""
+    def _find_backup(self) -> Optional[Path]:
         stem = self.path.name.split(".")[0]
         try:
             backups = sorted(
@@ -2466,10 +2473,13 @@ class GuiTail:
                 reverse=True,
             )
         except OSError:
-            return b""
-        if not backups:
-            return b""
-        backup = backups[0]
+            return None
+        return backups[0] if backups else None
+
+    def _read_backup(
+        self, backup: Path, cutoff: Optional[datetime]
+    ) -> Optional[List[str]]:
+        """返回备份里 cutoff 之后的行；文件还没写完/读失败返回 None（稍后重试）。"""
         recovered: List[str] = []
         try:
             if backup.name.endswith(".gz"):
@@ -2481,18 +2491,38 @@ class GuiTail:
                     ts = _tail_line_ts(line)
                     if ts is None:
                         continue
-                    # 只丢弃严格早于 last_ts 的行；同一毫秒内的行不能丢：
-                    # 2026-12-15 信用点购物的完成事件和上一条 task end 同为
-                    # 12:37:43.915，被 <= 过滤掉，报告里任务一直是 running。
-                    if self.last_ts is not None and ts < self.last_ts:
+                    # 多线程写日志时行的时间戳存在交错；只丢 cutoff 之前 3 秒窗口
+                    # 外的行，窗口内的行保留，重复 task 事件由 _seen_core 去重。
+                    if cutoff is not None and ts < cutoff - timedelta(seconds=3):
                         continue
                     recovered.append(line.rstrip("\n"))
-                    # 没有 last_ts（watcher 重启后截断）时只保留最后一段，避免整份旧日志重复处理
-                    if self.last_ts is None and len(recovered) > 500:
+                    if cutoff is None and len(recovered) > 500:
                         recovered.pop(0)
+        except (OSError, EOFError) as exc:
+            log.debug("备份 %s 尚未写完，稍后重试补读：%s", backup.name, exc)
+            return None
         except Exception as exc:  # noqa: BLE001
             log.warning("从 %s 补读失败：%s", backup.name, exc)
+            return None
+        return recovered
+
+    def _recover_backup(self) -> bytes:
+        """截断时从最新的 .bak.* 补读 last_ts 之后的行。"""
+        if self._pending_backup is not None:
+            backup = self._pending_backup
+            cutoff = self._pending_last_ts
+        else:
+            backup = self._find_backup()
+            cutoff = self.last_ts
+            if backup is None:
+                return b""
+        recovered = self._read_backup(backup, cutoff)
+        if recovered is None:
+            self._pending_backup = backup
+            self._pending_last_ts = cutoff
             return b""
+        self._pending_backup = None
+        self._pending_last_ts = None
         if not recovered:
             return b""
         log.info(
@@ -2605,6 +2635,7 @@ class TaskState:
     start: Optional[datetime] = None
     end: Optional[datetime] = None
     reason: str = ""
+    skipped: bool = False  # 按执行周期跳过（0 秒完成）
 
     @property
     def had_error(self) -> bool:
@@ -2615,6 +2646,7 @@ class TaskState:
         self.start = ts
         self.end = None
         self.reason = ""
+        self.skipped = False
         self.attempts.append(Attempt(start=ts))
 
     def complete(self, ts: datetime) -> None:
@@ -2660,6 +2692,7 @@ class TaskState:
             "start": iso(self.start),
             "end": iso(self.end),
             "reason": self.reason,
+            "skipped": self.skipped,
         }
 
     @classmethod
@@ -2676,6 +2709,7 @@ class TaskState:
             start=parse_iso(data.get("start")),
             end=parse_iso(data.get("end")),
             reason=data.get("reason", ""),
+            skipped=bool(data.get("skipped", False)),
         )
 
 
@@ -3055,6 +3089,7 @@ def build_report(
                 "state": item.state,
                 "reason": item.reason,
                 "duration_seconds": duration_seconds,
+                "skipped": bool(getattr(item, "skipped", False)),
                 "attempts": len(item.attempts),
                 "expected": item.expected,
                 "optional": item.optional,
@@ -3149,6 +3184,8 @@ def report_to_text(report: Dict[str, Any]) -> str:
             line += "：未执行"
         elif item["state"] == "running":
             line += "：未完成"
+        elif item.get("skipped"):
+            line += "　任务跳过"
         elif item["duration_seconds"] is not None:
             line += "　%s" % fmt_duration(item["duration_seconds"])
         lines.append(line)
@@ -3423,6 +3460,8 @@ def build_feishu_payload(report: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[st
                     line += "：未执行"
                 elif item["state"] == "running":
                     line += "：未完成"
+                elif item.get("skipped"):
+                    line += "　任务跳过"
                 elif item["duration_seconds"] is not None:
                     line += "　%s" % fmt_duration(item["duration_seconds"])
                 lines.append(line)
@@ -5286,6 +5325,7 @@ class MaaEndWatcher(Watcher):
                 run.fail_entry(entry, event.ts, "任务被取消")
             else:
                 run.complete_entry(entry, event.ts)
+                self._mark_skipped(run, entry, event.ts)
         elif event.kind == "task_failed":
             run.fail_entry(
                 entry,
@@ -5293,6 +5333,69 @@ class MaaEndWatcher(Watcher):
                 self._reason_text(str(event.data.get("reason") or ""), event.ts),
             )
         self._check_all_done(event.ts)
+
+    _WEEKDAYS = (
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+    )
+
+    def _task_schedule_days(self, entry: str) -> Optional[set]:
+        """按 MXU 实例配置里任务的 *Schedule 勾选，返回可执行的心跳日（0=周一）。"""
+        if self.instance is None:
+            return None
+        task = self.project_info.by_entry.get(entry)
+        name = task.name if task is not None else entry
+        instance_task = next(
+            (
+                item
+                for item in self.instance.tasks
+                if isinstance(item, dict) and item.get("taskName") == name
+            ),
+            None,
+        )
+        if instance_task is None:
+            return None
+        for key, value in (instance_task.get("optionValues") or {}).items():
+            if "schedule" not in str(key).lower() or not isinstance(value, dict):
+                continue
+            cases = value.get("caseNames") or []
+            if not cases:
+                return None
+            days = set()
+            for case in cases:
+                low = str(case).lower()
+                for index, day in enumerate(self._WEEKDAYS):
+                    if day in low:
+                        days.add(index)
+            return days
+        return None
+
+    def _mark_skipped(self, run: Run, entry: str, ts: datetime) -> None:
+        """按周期跳过的任务：完成耗时为 0 且当天不在勾选的心跳日里。"""
+        days = self._task_schedule_days(entry)
+        if not days:
+            return
+        task = next(
+            (
+                item
+                for item in run.tasks
+                if item.key == entry
+                and item.state == "completed"
+                and item.end == ts
+            ),
+            None,
+        )
+        if task is None:
+            return
+        start = task.start or ts
+        duration = (task.end - start).total_seconds() if task.end else 0.0
+        if duration <= 2 and start.weekday() not in days:
+            task.skipped = True
 
     def _reason_text(self, raw: str, ts: datetime) -> str:
         mapping = {

@@ -29,7 +29,7 @@ MaaEnd（终末地 / MXU）的无人值守运行：
 ## 2. 快速命令
 
 ```bash
-# 全量测试（当前 153 个）
+# 全量测试（当前 157 个）
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 
 # 单个测试类
@@ -153,6 +153,7 @@ MAA 运行在 App Sandbox 容器里，launchd 下的 Python 直接读容器会�
 
 ### 5.1 菜单栏 App 启动
 
+0. 单实例保护：`applicationDidFinishLaunching` 先检查同 bundle id 是否已有实例；有则激活它并退出自己，避免 LaunchAgent（登录/kickstart）与手动 `open`/Sparkle 重启同时拉起两个副本，出现两个菜单栏图标和两个 watcher；
 1. `applicationDidFinishLaunching` 建目录、读 `settings.json`、装状态栏图标；
 2. `bootstrap()` 解析 security bookmark / `MAA_NOTIFY_SOURCE_DIR`；
 3. `syncBundledRuntime()` 把 App 包内 `Contents/Resources/maa_notify.py`
@@ -289,7 +290,7 @@ CLI 全局参数：`--config`、`--dry-run`、`--verbose`、`--state-dir`。
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 ```
 
-- 目前 153 个测试；纯标准库，临时目录 + `unittest.mock`；
+- 目前 157 个测试；纯标准库，临时目录 + `unittest.mock`；
 - 常用模式：`object.__new__(mn.Watcher)` 构造轻量 watcher、patch `STATE_PATH`、
   patch `subprocess.run`、`tempfile.TemporaryDirectory`；
 - 更新提醒测试在 `TestUpdateNotification` / `TestUpdateRestartWiring`；

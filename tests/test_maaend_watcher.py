@@ -914,6 +914,42 @@ class TestCoreLogRotation(MaaEndWatcherFixture):
         self.assertEqual(watcher.active.tasks[1].state, "running")
 
 
+class TestSkippedTasks(MaaEndWatcherFixture):
+    def test_skip_by_schedule_option(self):
+        watcher = self.make_watcher()
+        for item in watcher.instance.tasks:
+            if item.get("taskName") == "VisitFriends":
+                item["optionValues"] = {
+                    "VisitFriendsSchedule": {
+                        "type": "checkbox",
+                        "caseNames": ["VisitFriendsScheduleTuesday"],
+                    }
+                }
+        self.assertEqual(watcher._task_schedule_days("VisitFriendsMain"), {1})
+
+        run = mn.Run.create(
+            "2026-12-17T12:32",
+            datetime(2026, 12, 17, 12, 32),
+            [mn.ExpectedTask("VisitFriendsMain", "VisitFriends", "VisitFriends")],
+        )
+        task = run.tasks[0]
+        task.begin(datetime(2026, 12, 17, 12, 33))  # 周四，不在周二
+        task.complete(datetime(2026, 12, 17, 12, 33))
+        watcher._mark_skipped(run, "VisitFriendsMain", datetime(2026, 12, 17, 12, 33))
+        self.assertTrue(task.skipped)
+
+        run2 = mn.Run.create(
+            "2026-12-15T12:32",
+            datetime(2026, 12, 15, 12, 32),
+            [mn.ExpectedTask("VisitFriendsMain", "VisitFriends", "VisitFriends")],
+        )
+        task2 = run2.tasks[0]
+        task2.begin(datetime(2026, 12, 15, 12, 33))  # 周二，命中
+        task2.complete(datetime(2026, 12, 15, 12, 33))
+        watcher._mark_skipped(run2, "VisitFriendsMain", datetime(2026, 12, 15, 12, 33))
+        self.assertFalse(task2.skipped)
+
+
 class TestScheduleChange(MaaEndWatcherFixture):
     """改定时后，新加且今天已经过去的时段不应补发“未检测到运行”。"""
 

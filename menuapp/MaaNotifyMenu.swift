@@ -415,6 +415,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let updaterDelegate = MaaUpdaterDelegate()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // 单实例保护：LaunchAgent（登录/kickstart）、手动 open、Sparkle 重启
+        // 可能同时拉起两个副本，导致菜单栏出现两个图标、两个 watcher 抢同一份
+        // 日志和 state。检测到已有同 bundle id 实例时，激活它并退出当前实例。
+        let me = ProcessInfo.processInfo.processIdentifier
+        if let bundleID = Bundle.main.bundleIdentifier {
+            let others = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+                .filter { $0.processIdentifier != me }
+            if let existing = others.first {
+                existing.activate(options: [.activateIgnoringOtherApps])
+                NSApp.terminate(nil)
+                return
+            }
+        }
+
         ensureDirectory(kAppSupport)
         ensureDirectory(kMenuDir)
         ensureDirectory(kStateDir)
