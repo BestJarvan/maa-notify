@@ -113,7 +113,7 @@
 
 - 核心日志原地截断（2026-12-14 12:53:34）：`maafw.log` 的 inode 不变、大小变小，旧 fd 读不到被截掉的内容，`AutoEssenceSchedule Succeeded`（基质刷取完成）只留在 `maafw.bak.<时间>.log.gz` 里，报告把基质刷取当成 running。现在 `GuiTail` 在截断时按行首时间戳从最新的 `.bak.*`（含 gz）补读 `last_ts` 之后的行，再从头读新文件；测试见 `TestGuiTailRotation.test_truncate_recovers_tail_from_backup`。补读按 `ts < last_ts - 3s` 过滤（同毫秒及 3 秒窗口内的交错行保留，重复 task 事件由 `_seen_core` 去重）：2026-12-15 信用点购物的完成事件和上一条 `task end` 同为 12:37:43.915，之前用 `<=` 被过滤掉；2026-12-16 购买稳定物资的失败事件 12:38:42.787 在时间戳 12:38:42.797 的行之后才被截断，只用 `< last_ts` 仍会丢。测试见 `test_truncate_recovers_same_timestamp_lines` / `test_truncate_recovers_out_of_order_lines`。
 
-轮转的 `.bak.*.log.gz` 是边压边写的（2026-12-17 12:40:16 的 `OutpostTradingSchedule completed`、13:23:32 的 `ProtocolSpaceSchedule completed` 就因此丢了，报告把这两项显示成 running，最后整轮判 timeout + 兜底结束）。现在 `_recover_backup` 读到没写完的 gzip 不会放弃：保留 pending 备份路径和 cutoff，后续每个 tick 继续补读，压缩完成后补回事件。测试见 `test_truncate_waits_for_backup_completion`。
+轮转的 `.bak.*.log.gz` 是边压边写的（2026-12-17 12:40:16 的 `OutpostTradingSchedule completed`、13:23:32 的 `ProtocolSpaceSchedule completed` 就因此丢了，报告把这两项显示成 running，最后整轮判 timeout + 兜底结束）。现在 `_recover_backup` 读到没写完的 gzip 不会放弃：保留 pending 备份路径和 cutoff，后续每个 tick 继续补读，压缩完成后补回事件。测试见 `test_truncate_waits_for_backup_completion`。另外补读时无条件保留备份最后 300 行（`_BACKUP_TAIL_LINES`，按行文本去重），防止 cutoff 取晚时漏掉轮转瞬间的完成事件（2026-12-18 12:54:05 基质刷取完成事件再次丢失就是这个原因）；补读日志会记录 cutoff、备份最后时间、按 cutoff 行数和尾部兜底行数。测试见 `test_truncate_recovers_backup_tail_when_cutoff_late`。
 
 按执行周期跳过的任务在报告里不再显示 `0s`：`MaaEndWatcher` 按 MXU 实例配置的 `*Schedule` 勾选判断当天不在执行日、且任务 0 秒完成，标记 `skipped`，文本/飞书卡片显示「任务跳过」。
 - 2026-12-11 实测 MaaEnd v3.4.0：`--autostart` 下第一条 `任务[1]: entry=` 会**先于**

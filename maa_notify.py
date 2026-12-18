@@ -38,6 +38,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, time as dtime, timedelta
 from pathlib import Path
@@ -2361,6 +2362,7 @@ class GuiTail:
         # 截断时轮转备份可能还在压缩/写入，补读失败后保留现场，下个 tick 继续试
         self._pending_backup: Optional[Path] = None
         self._pending_last_ts: Optional[datetime] = None
+        self._last_backup_diag: Dict[str, Any] = {}
 
     def _close(self) -> None:
         fh, self._fh = self._fh, None
@@ -2476,11 +2478,21 @@ class GuiTail:
             return None
         return backups[0] if backups else None
 
+    _BACKUP_TAIL_LINES = 300
+
     def _read_backup(
         self, backup: Path, cutoff: Optional[datetime]
     ) -> Optional[List[str]]:
-        """返回备份里 cutoff 之后的行；文件还没写完/读失败返回 None（稍后重试）。"""
+        """返回备份里 cutoff 之后的行，并兜底保留备份最后 300 行。
+
+        文件还没写完/读失败返回 None（稍后重试）。尾部兜底是为了防止 cutoff
+        算晚（last_ts 落在事件之后）时把轮转瞬间的完成事件漏掉；重复事件由
+        MaaEndWatcher._seen_core 的 (task_id, kind) 去重。
+        """
         recovered: List[str] = []
+        tail: deque = deque(maxlen=self._BACKUP_TAIL_LINES)
+        seen = set()
+        last_ts: Optional[datetime] = None
         try:
             if backup.name.endswith(".gz"):
                 handle = gzip.open(backup, "rt", encoding="utf-8", errors="replace")
@@ -2491,11 +2503,17 @@ class GuiTail:
                     ts = _tail_line_ts(line)
                     if ts is None:
                         continue
+                    last_ts = ts
+                    text = line.rstrip("\n")
+                    tail.append(text)
                     # 多线程写日志时行的时间戳存在交错；只丢 cutoff 之前 3 秒窗口
-                    # 外的行，窗口内的行保留，重复 task 事件由 _seen_core 去重。
+                    # 外的行，窗口内的行保留。
                     if cutoff is not None and ts < cutoff - timedelta(seconds=3):
                         continue
-                    recovered.append(line.rstrip("\n"))
+                    if text in seen:
+                        continue
+                    seen.add(text)
+                    recovered.append(text)
                     if cutoff is None and len(recovered) > 500:
                         recovered.pop(0)
         except (OSError, EOFError) as exc:
@@ -2504,6 +2522,21 @@ class GuiTail:
         except Exception as exc:  # noqa: BLE001
             log.warning("从 %s 补读失败：%s", backup.name, exc)
             return None
+        filtered = len(recovered)
+        tail_added = 0
+        for text in tail:
+            if text in seen:
+                continue
+            seen.add(text)
+            recovered.append(text)
+            tail_added += 1
+        self._last_backup_diag = {
+            "backup": backup.name,
+            "cutoff": cutoff,
+            "last_ts": last_ts,
+            "filtered": filtered,
+            "tail_added": tail_added,
+        }
         return recovered
 
     def _recover_backup(self) -> bytes:
@@ -2523,10 +2556,25 @@ class GuiTail:
             return b""
         self._pending_backup = None
         self._pending_last_ts = None
+        diag = self._last_backup_diag
         if not recovered:
+            log.info(
+                "%s 截断补读 0 行（backup=%s cutoff=%s 备份最后=%s）",
+                self.path.name,
+                backup.name,
+                cutoff,
+                diag.get("last_ts"),
+            )
             return b""
         log.info(
-            "%s 截断，从 %s 补读 %d 行", self.path.name, backup.name, len(recovered)
+            "%s 截断，从 %s 补读 %d 行（cutoff=%s 备份最后=%s，按 cutoff %d + 尾部兜底 %d）",
+            self.path.name,
+            backup.name,
+            len(recovered),
+            cutoff,
+            diag.get("last_ts"),
+            diag.get("filtered"),
+            diag.get("tail_added"),
         )
         return ("\n".join(recovered) + "\n").encode("utf-8")
 

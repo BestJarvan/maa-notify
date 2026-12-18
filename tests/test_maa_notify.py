@@ -1230,6 +1230,32 @@ class TestGuiTailRotation(unittest.TestCase):
             second = tail.read_new()
             self.assertIn("[2026-12-17 12:40:16.100][INF] done", second)
 
+    def test_truncate_recovers_backup_tail_when_cutoff_late(self):
+        """cutoff 落在备份事件之后时，靠最后 300 行兜底把完成事件捞回来。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "maafw.log"
+            path.write_text(
+                "[2026-12-18 12:54:05.900][INF] live-late\n", encoding="utf-8"
+            )
+            tail = mn.GuiTail(path)
+            self.assertEqual(
+                tail.read_new(), ["[2026-12-18 12:54:05.900][INF] live-late"]
+            )
+            backup = Path(tmp) / "maafw.bak.2026.12.18-12.54.05.886.log.gz"
+            with gzip.open(backup, "wt", encoding="utf-8") as fh:
+                fh.write("[2026-12-18 12:54:05.800][INF] old\n")
+                fh.write(
+                    "[2026-12-18 12:54:05.885][INF] "
+                    "complete-AutoEssenceSchedule\n"
+                )
+            path.write_text(
+                "[2026-12-18 12:54:05.950][INF] next\n", encoding="utf-8"
+            )
+            self.assertIn(
+                "[2026-12-18 12:54:05.885][INF] complete-AutoEssenceSchedule",
+                tail.read_new(),
+            )
+
     def test_seek_end_ignores_existing_content(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "gui.log"
