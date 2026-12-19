@@ -115,6 +115,8 @@
 
 轮转的 `.bak.*.log.gz` 是边压边写的（2026-12-17 12:40:16 的 `OutpostTradingSchedule completed`、13:23:32 的 `ProtocolSpaceSchedule completed` 就因此丢了，报告把这两项显示成 running，最后整轮判 timeout + 兜底结束）。现在 `_recover_backup` 读到没写完的 gzip 不会放弃：保留 pending 备份路径和 cutoff，后续每个 tick 继续补读，压缩完成后补回事件。测试见 `test_truncate_waits_for_backup_completion`。另外补读时无条件保留备份最后 300 行（`_BACKUP_TAIL_LINES`，按行文本去重），防止 cutoff 取晚时漏掉轮转瞬间的完成事件（2026-12-18 12:54:05 基质刷取完成事件再次丢失就是这个原因）；补读日志会记录 cutoff、备份最后时间、按 cutoff 行数和尾部兜底行数。测试见 `test_truncate_recovers_backup_tail_when_cutoff_late`。
 
+MaaFramework 轮转时先写 `maafw.bak.<时间>.log.gz.<时间>.tmp`，压缩完才改名成 `.log.gz`（2026-12-19 12:39/13:01 两次轮转都是这样）。`_find_backup` 遇到“最新的是 .tmp”会返回 None 并保留 pending（下个 tick 再找），`_read_backup` 读到没有时间戳的文件也按未就绪重试；否则会把 .tmp 当文本读、补读 0 行还清掉 pending，丢掉完成事件。测试见 `test_truncate_waits_for_tmp_backup_to_be_renamed`。
+
 按执行周期跳过的任务在报告里不再显示 `0s`：`MaaEndWatcher` 按 MXU 实例配置的 `*Schedule` 勾选判断当天不在执行日、且任务 0 秒完成，标记 `skipped`，文本/飞书卡片显示「任务跳过」。
 - 2026-12-11 实测 MaaEnd v3.4.0：`--autostart` 下第一条 `任务[1]: entry=` 会**先于**
   `启动任务, 实例: ..., 任务数: N` 写出（同一秒）。解析器会缓存 10 秒内的

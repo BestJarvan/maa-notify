@@ -29,7 +29,7 @@ MaaEnd（终末地 / MXU）的无人值守运行：
 ## 2. 快速命令
 
 ```bash
-# 全量测试（当前 158 个）
+# 全量测试（当前 159 个）
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 
 # 单个测试类
@@ -290,7 +290,7 @@ CLI 全局参数：`--config`、`--dry-run`、`--verbose`、`--state-dir`。
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 ```
 
-- 目前 158 个测试；纯标准库，临时目录 + `unittest.mock`；
+- 目前 159 个测试；纯标准库，临时目录 + `unittest.mock`；
 - 常用模式：`object.__new__(mn.Watcher)` 构造轻量 watcher、patch `STATE_PATH`、
   patch `subprocess.run`、`tempfile.TemporaryDirectory`；
 - 更新提醒测试在 `TestUpdateNotification` / `TestUpdateRestartWiring`；

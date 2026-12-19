@@ -2360,6 +2360,7 @@ class GuiTail:
         self.last_ts: Optional[datetime] = None
         self._fh: Optional[Any] = None
         # 截断时轮转备份可能还在压缩/写入，补读失败后保留现场，下个 tick 继续试
+        self._pending: bool = False
         self._pending_backup: Optional[Path] = None
         self._pending_last_ts: Optional[datetime] = None
         self._last_backup_diag: Dict[str, Any] = {}
@@ -2394,6 +2395,7 @@ class GuiTail:
         self.ident = (st.st_dev, st.st_ino)
         self.partial = b""
         self.last_ts = None
+        self._pending = False
         self._pending_backup = None
         self._pending_last_ts = None
 
@@ -2440,8 +2442,8 @@ class GuiTail:
             self._close()
             self.partial = b""
             self.offset = 0
-        elif self._pending_backup is not None:
-            # 上次截断时备份还没写完（gzip 还在压缩），这次再试
+        elif self._pending:
+            # 上次截断时备份还没出现/还没写完（gzip 还在压缩），这次再试
             data += self._recover_backup()
 
         if self._fh is None:
@@ -2469,14 +2471,21 @@ class GuiTail:
     def _find_backup(self) -> Optional[Path]:
         stem = self.path.name.split(".")[0]
         try:
-            backups = sorted(
-                (item for item in self.path.parent.glob(stem + ".bak.*") if item.is_file()),
-                key=lambda item: item.stat().st_mtime,
-                reverse=True,
-            )
+            backups = [
+                item
+                for item in self.path.parent.glob(stem + ".bak.*")
+                if item.is_file()
+            ]
+            if not backups:
+                return None
+            newest = max(backups, key=lambda item: item.stat().st_mtime)
         except OSError:
             return None
-        return backups[0] if backups else None
+        # MaaFramework 先写 maafw.bak.<ts>.log.gz.<ts>.tmp，再改名成 .log.gz；
+        # 最新的是 .tmp 说明这一轮的备份还没写完，先等改名（否则会读错文件/读到旧备份）。
+        if newest.name.endswith(".tmp"):
+            return None
+        return newest
 
     _BACKUP_TAIL_LINES = 300
 
@@ -2522,6 +2531,9 @@ class GuiTail:
         except Exception as exc:  # noqa: BLE001
             log.warning("从 %s 补读失败：%s", backup.name, exc)
             return None
+        if last_ts is None:
+            log.debug("备份 %s 没有带时间戳的行，稍后重试补读", backup.name)
+            return None
         filtered = len(recovered)
         tail_added = 0
         for text in tail:
@@ -2541,19 +2553,28 @@ class GuiTail:
 
     def _recover_backup(self) -> bytes:
         """截断时从最新的 .bak.* 补读 last_ts 之后的行。"""
-        if self._pending_backup is not None:
+        if self._pending:
             backup = self._pending_backup
             cutoff = self._pending_last_ts
+            # 备份可能已经从 .tmp 改名成 .log.gz；找不到就重新选最新的
+            if backup is None or not backup.exists():
+                backup = self._find_backup()
         else:
             backup = self._find_backup()
             cutoff = self.last_ts
-            if backup is None:
-                return b""
+        if backup is None:
+            # 备份还没出现或还在压缩（.tmp），保留 pending 下个 tick 再找
+            self._pending = True
+            self._pending_backup = None
+            self._pending_last_ts = cutoff
+            return b""
         recovered = self._read_backup(backup, cutoff)
         if recovered is None:
+            self._pending = True
             self._pending_backup = backup
             self._pending_last_ts = cutoff
             return b""
+        self._pending = False
         self._pending_backup = None
         self._pending_last_ts = None
         diag = self._last_backup_diag

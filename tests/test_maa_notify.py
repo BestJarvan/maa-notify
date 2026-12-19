@@ -1256,6 +1256,34 @@ class TestGuiTailRotation(unittest.TestCase):
                 tail.read_new(),
             )
 
+    def test_truncate_waits_for_tmp_backup_to_be_renamed(self):
+        """MaaFramework 先写 .gz.<ts>.tmp 再改名；不要读 .tmp，也不丢轮转事件。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "maafw.log"
+            path.write_text(
+                "[2026-12-19 12:39:40.380][INF] x\n"
+                "[2026-12-19 12:39:40.388][INF] y\n",
+                encoding="utf-8",
+            )
+            tail = mn.GuiTail(path)
+            tail.read_new()
+            stamp = "2026.12.19-12.39.40.688"
+            tmp_file = (
+                Path(tmp)
+                / ("maafw.bak.%s.log.gz.2026.12.19-12.39.40.876.tmp" % stamp)
+            )
+            final = Path(tmp) / ("maafw.bak.%s.log.gz" % stamp)
+            with gzip.open(tmp_file, "wt", encoding="utf-8") as fh:
+                fh.write("[2026-12-19 12:39:40.687][INF] Outpost done\n")
+            path.write_text(
+                "[2026-12-19 12:39:40.900][INF] next\n", encoding="utf-8"
+            )
+            first = tail.read_new()
+            self.assertNotIn("[2026-12-19 12:39:40.687][INF] Outpost done", first)
+            tmp_file.rename(final)
+            second = tail.read_new()
+            self.assertIn("[2026-12-19 12:39:40.687][INF] Outpost done", second)
+
     def test_seek_end_ignores_existing_content(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "gui.log"
