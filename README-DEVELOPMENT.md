@@ -112,7 +112,7 @@ MaaNotify-<版本>-sparkle.zip      # Sparkle 自动更新包，只含 App
 | `tests/` | Python 单元测试和日志回放测试 |
 | `scripts/` | Sparkle 密钥、appcast 和本地更新验证脚本 |
 | `docs/` | MaaEnd、发布和兼容性说明 |
-| `AGENTS.md` | 完整的项目地图、架构约定和维护不变量 |
+| `AGENTS.md` | 项目入口摘要、架构约定、维护不变量和详情文档路由 |
 
 新增 Swift 文件时，必须把它加入 `menuapp/build.sh` 的 `swiftc` 文件列表。
 
@@ -136,9 +136,10 @@ MAA 运行在 App Sandbox 容器中。菜单栏 App 通过用户选择的目录�
 watcher 的主要入口是：
 
 ```bash
-/usr/bin/python3 -B app/maa_notify.py \
-  --config menuapp/config.json \
-  --state-dir menuapp/state watch
+/usr/bin/python3 -B \
+  ~/Library/Application\ Support/MaaNotify/app/maa_notify.py \
+  --config ~/Library/Application\ Support/MaaNotify/menuapp/config.json \
+  --state-dir ~/Library/Application\ Support/MaaNotify/menuapp/state watch
 ```
 
 主要运行逻辑在 `Watcher.tick` 和 `MaaEndWatcher`。新增自动操作时，必须同时考虑 dry-run、空闲保护、状态持久化、失败回退和日志记录。
@@ -250,4 +251,3 @@ chore/       # CI、构建和杂项
 - [MaaEnd 自动更新](docs/maaend-app-update.md)
 - [MaaEnd 定时同步注意事项](docs/maaend-schedule-pitfall.md)
 - [MaaEnd 验证清单](docs/maaend-verify.md)
-
