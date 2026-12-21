@@ -3,7 +3,7 @@
 > 何时读：找入口函数、改某段代码、不知道从哪个符号入手时。
 > 什么时候不用读：只查文件分工时（看 AGENTS.md 第 4 节的表）。
 > 关键词：DEFAULT_CONFIG、GuiTail、Watcher、MaaEndWatcher、build_report、send_feishu、restart_maa、cmd_*。
-> 最后核对版本：1.2.5（2026-12-21）
+> 最后核对版本：1.2.6（2026-12-21）
 
 `maa_notify.py` 里最常打交道的符号：
 
@@ -21,6 +21,11 @@
 | `build_update_payload` | 更新提醒卡片（飞书 / 通用 / Bark / 钉钉 / 企微） |
 | `send_feishu` / `get_notify` | provider 归一化与发送 |
 | `maa_process_running` | `pgrep -f <app_path>` |
+| `random_launch_enabled` / `random_launch_offset` / `apply_random_launch` | 随机拉起开关、种子偏移（±30min）、生效定时计算 |
+| `maa_base_schedule` / `effective_schedule_for` | 基准定时（含防漂移快照）/ 当前生效定时（CLI 与状态输出） |
+| `Watcher._update_effective_schedule` | 每 tick 按日期/开关重算生效定时；MAA/launch 跟随已存储值 |
+| `Watcher._check_random_schedule_write` | MAA 空闲时写入当日随机定时；关闭后恢复基准 |
+| `MaaEndWatcher._check_random_schedule_sync` | launch 模式空闲时同步随机定时进 MXU 策略 |
 | `maa_app_bundle_version` | 读 `/Applications/MAA.app` 的 `CFBundleShortVersionString` |
 | `quit_maa_app` | AppleScript 退出 → 等待 → SIGTERM 兜底 |
 | `open_maa_app` | `open -a <app_path>` |

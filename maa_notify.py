@@ -24,6 +24,7 @@ import logging
 import logging.handlers
 import os
 import plistlib
+import random
 import re
 import shutil
 import signal
@@ -195,6 +196,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "schedule_plist": "",
         "schedule_times": [],
         "fallback_times": ["07:02", "19:01"],
+        "random_launch": False,
     },
     "maaend": {
         "app_path": str(MAAEND_APP_PATH),
@@ -215,6 +217,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
         "game_process_pattern": str(MAAEND_PLAYCOVER_GAME),
         "schedule_times": [],
         "fallback_times": [],
+        "random_launch": False,
         "include_closedown": True,
         "auto_install_update": False,
         "update_relaunch": True,
@@ -1132,6 +1135,87 @@ def read_schedule(cfg: Dict[str, Any]) -> List[Tuple[int, int]]:
         except ValueError:
             continue
     return sorted(set(slots))
+
+
+RANDOM_LAUNCH_WINDOW_MINUTES = 30
+
+
+def random_launch_enabled(cfg: Dict[str, Any], project: str) -> bool:
+    """随机拉起开关。MaaEnd 的 monitor 模式不拉起应用，视为关闭。"""
+    if project == "maaend":
+        section = cfg.get("maaend") or {}
+        mode = str(section.get("start_mode") or "launch")
+        return bool(section.get("random_launch", False)) and mode in ("launch", "direct")
+    return bool((cfg.get("maa") or {}).get("random_launch", False))
+
+
+def random_launch_offset(day: str, project: str, hour: int, minute: int) -> int:
+    """以日期+项目+时间点做种子：同一天同一时间点偏移稳定，重启不重掷。"""
+    seed = "%s|%s|%02d:%02d" % (day, project, hour, minute)
+    return random.Random(seed).randint(
+        -RANDOM_LAUNCH_WINDOW_MINUTES, RANDOM_LAUNCH_WINDOW_MINUTES
+    )
+
+
+def apply_random_launch(
+    base: List[Tuple[int, int]], day: str, project: str, enabled: bool
+) -> List[Tuple[int, int]]:
+    """对每个定时点独立施加 ±30 分钟偏移；跨午夜钳制到当天，排序去重。"""
+    if not enabled or not base:
+        return sorted(set(base))
+    slots: List[Tuple[int, int]] = []
+    for hour, minute in base:
+        total = hour * 60 + minute + random_launch_offset(day, project, hour, minute)
+        total = max(0, min(23 * 60 + 59, total))
+        slots.append((total // 60, total % 60))
+    return sorted(set(slots))
+
+
+def maa_base_schedule(cfg: Dict[str, Any], state: Dict[str, Any]) -> List[Tuple[int, int]]:
+    """MAA 的基准定时。
+
+    开启随机后写入 MAA 的是随机值；如果定时来源是 MAA 自身（schedule_times
+    为空），read_schedule 会把随机值读回来，必须以 state 里的基准快照为准，
+    避免“随机值再随机”造成漂移。
+    """
+    configured = parse_schedule_times((cfg.get("maa") or {}).get("schedule_times") or [])
+    if configured:
+        return configured
+    snapshot = parse_schedule_times(state.get("random_base_schedule") or [])
+    if snapshot:
+        return snapshot
+    return read_schedule(cfg)
+
+
+def effective_schedule_for(
+    cfg: Dict[str, Any],
+    project: str,
+    state: Optional[Dict[str, Any]] = None,
+    now: Optional[datetime] = None,
+) -> List[Tuple[int, int]]:
+    """当前生效的定时（CLI / 状态输出用）。
+
+    MAA 与 MaaEnd launch 模式的实际触发时刻由目标应用里已存储的定时决定，
+    因此生效定时跟随最近一次成功写入/同步的值；direct 模式由 Notify 自己
+    触发，直接用当日随机值。
+    """
+    now = now or datetime.now()
+    state = state or {}
+    if project == "maaend":
+        base = read_maaend_schedule(cfg)
+    else:
+        base = maa_base_schedule(cfg, state)
+    enabled = random_launch_enabled(cfg, project)
+    uses_stored = project == "maa" or (
+        str((cfg.get("maaend") or {}).get("start_mode") or "launch") == "launch"
+    )
+    if enabled and uses_stored:
+        key = "random_schedule_written" if project == "maa" else "random_schedule_synced"
+        marker = state.get(key) or {}
+        stored = parse_schedule_times(marker.get("slots") or [])
+        if marker.get("enabled") and stored and not marker.get("dry_run"):
+            return stored
+    return apply_random_launch(base, now.strftime("%Y-%m-%d"), project, enabled)
 
 
 def auto_start_due(
@@ -3789,6 +3873,7 @@ def append_history(report: Dict[str, Any]) -> None:
 
 class Watcher:
     project = "maa"
+    random_marker_key = "random_schedule_written"
 
     def __init__(self, cfg: Dict[str, Any], config_path: Path, dry_run: bool = False):
         self.cfg = cfg
@@ -3796,10 +3881,17 @@ class Watcher:
         self.feishu_ready = feishu_configured(cfg)
         self.dry_run = dry_run or bool(cfg.get("runtime", {}).get("dry_run"))
         self.expected = load_expected_tasks(cfg)
-        self.schedule = read_schedule(cfg)
+        self.base_schedule = read_schedule(cfg)
         self.state_path = STATE_PATH
         self.state = load_state(self.state_path, datetime.now())
         self.installed_at = parse_iso(self.state.get("installed_at")) or datetime.now()
+        self.base_schedule = maa_base_schedule(cfg, self.state)
+        self.schedule = apply_random_launch(
+            self.base_schedule,
+            datetime.now().strftime("%Y-%m-%d"),
+            self.project,
+            random_launch_enabled(cfg, self.project),
+        )
         self.tail = GuiTail(expand_path(cfg["maa"]["gui_log"]))
         self.asst_tail = GuiTail(expand_path(cfg["maa"]["asst_log"]))
         self.maa_version = str(self.state.get("maa_app_version") or "")
@@ -3823,6 +3915,7 @@ class Watcher:
             self.state.get("pending_restart_version") or ""
         )
         self.last_auto_check = 0.0
+        self.last_random_write_check = 0.0
         self.keeper = KeepAwake()
         self.last_wake_attempt = 0.0
         self.awake_until: Optional[datetime] = None
@@ -4201,14 +4294,110 @@ class Watcher:
             return
         self.last_schedule_refresh = now
         try:
-            self.schedule = read_schedule(self.cfg)
+            if self._random_launch_enabled():
+                configured = parse_schedule_times(
+                    self.cfg["maa"].get("schedule_times") or []
+                )
+                if configured:
+                    self.state["random_base_schedule"] = [
+                        "%02d:%02d" % item for item in configured
+                    ]
+                elif not self.state.get("random_base_schedule"):
+                    raw = read_schedule(self.cfg)
+                    self.state["random_base_schedule"] = [
+                        "%02d:%02d" % item for item in raw
+                    ]
+            self.base_schedule = maa_base_schedule(self.cfg, self.state)
         except Exception as exc:  # noqa: BLE001
             log.warning("刷新定时失败：%s", exc)
-        self._sync_schedule_times(now)
+        self._update_effective_schedule(now)
+
+    def _random_launch_enabled(self) -> bool:
+        return random_launch_enabled(self.cfg, self.project)
+
+    def _random_uses_stored_schedule(self) -> bool:
+        """实际触发时刻是否由目标应用里已存储的定时决定。"""
+        return True
+
+    def _update_effective_schedule(self, now: datetime) -> None:
+        """按当日日期/开关计算生效定时；日期切换时自动重掷。
+
+        MAA（及 MaaEnd launch）的触发时刻以目标应用里实际存储的定时为准：
+        当日随机值还没写进去时，沿用上次写入值监控，避免误报漏跑。
+        """
+        enabled = self._random_launch_enabled()
+        effective = apply_random_launch(
+            self.base_schedule, now.strftime("%Y-%m-%d"), self.project, enabled
+        )
+        if enabled and self._random_uses_stored_schedule():
+            marker = self.state.get(self.random_marker_key) or {}
+            stored = parse_schedule_times(marker.get("slots") or [])
+            if marker.get("enabled") and stored and not marker.get("dry_run"):
+                effective = stored
+        if effective != self.schedule:
+            self.schedule = effective
+            self._sync_schedule_times(now)
+
+    def _check_random_schedule_write(self, now: datetime) -> None:
+        """随机拉起：MAA 空闲时把当日随机定时写进 MAA；关闭开关后恢复基准。
+
+        MAA 正在运行时不写（避免打断任务），每 5 分钟重试一次；
+        dry-run 只记日志。写入复用 write_maa_schedule 的备份/校验/回滚。
+        """
+        enabled = self._random_launch_enabled()
+        marker = self.state.get(self.random_marker_key) or {}
+        if not enabled and not marker.get("enabled"):
+            return
+        if enabled:
+            target = apply_random_launch(
+                self.base_schedule, now.strftime("%Y-%m-%d"), self.project, True
+            )
+        else:
+            target = self.base_schedule
+        if not target:
+            return
+        times = ["%02d:%02d" % item for item in target]
+        if marker.get("enabled") == enabled and marker.get("slots") == times:
+            return
+        if now.timestamp() - self.last_random_write_check < 300:
+            return
+        self.last_random_write_check = now.timestamp()
+        if self._maa_running() is not False:
+            log.info("MAA 正在运行，随机定时稍后写入（%s）", "、".join(times))
+            return
+        if self.dry_run:
+            log.info("dry-run 随机定时写入：%s", "、".join(times))
+            self.state[self.random_marker_key] = {
+                "enabled": enabled,
+                "slots": times,
+                "dry_run": True,
+            }
+            return
+        try:
+            write_maa_schedule(self.cfg, target, restart=False)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("随机定时写入失败，稍后重试：%s", exc)
+            return
+        self.state[self.random_marker_key] = {
+            "enabled": enabled,
+            "slots": times,
+            "date": now.strftime("%Y-%m-%d"),
+        }
+        if not enabled:
+            self.state.pop("random_base_schedule", None)
+        self._save_state()
+        log.info(
+            "随机拉起：已%s MAA 定时 %s",
+            "写入" if enabled else "恢复",
+            "、".join(times),
+        )
 
     def _slot_for_event(
         self, ts: datetime
     ) -> Optional[Tuple[datetime, str, bool]]:
+        # 多个定时点（尤其随机后可能彼此靠近）时，取距离事件最近且
+        # 未处理过的 slot，避免运行被匹配到错误的时段。
+        best: Optional[Tuple[float, datetime, str, bool]] = None
         for hour, minute in self.schedule:
             slot = datetime(ts.year, ts.month, ts.day, hour, minute)
             key = slot.strftime("%Y-%m-%dT%H:%M")
@@ -4219,13 +4408,19 @@ class Watcher:
                 minutes=self._hard_timeout()
             ):
                 late = ts > slot + timedelta(minutes=self._grace())
-                return slot, key, late
-        return None
+                distance = abs((ts - slot).total_seconds())
+                if best is None or distance < best[0]:
+                    best = (distance, slot, key, late)
+        if best is None:
+            return None
+        return best[1], best[2], best[3]
 
     # -- 事件处理 ----------------------------------------------------------
 
     def tick(self, now: datetime) -> None:
         self._refresh_schedule(now)
+        self._update_effective_schedule(now)
+        self._check_random_schedule_write(now)
         self._check_wake(now)
         self._check_auto_start(now)
         if not self.access_ok:
@@ -4825,6 +5020,7 @@ class MaaEndWatcher(Watcher):
     """终末地（MaaEnd / MXU）监控。"""
 
     project = "maaend"
+    random_marker_key = "random_schedule_synced"
 
     def __init__(self, cfg: Dict[str, Any], config_path: Path, dry_run: bool = False):
         self.cfg = cfg
@@ -4835,7 +5031,13 @@ class MaaEndWatcher(Watcher):
         self.instance = self._pick_instance()
         self.instance_name = self.instance.name if self.instance else ""
         self.expected = self._load_expected()
-        self.schedule = read_maaend_schedule(cfg)
+        self.base_schedule = read_maaend_schedule(cfg)
+        self.schedule = apply_random_launch(
+            self.base_schedule,
+            datetime.now().strftime("%Y-%m-%d"),
+            self.project,
+            random_launch_enabled(cfg, self.project),
+        )
         self.paths = maaend_paths(cfg)
         self.state_path = APP_SUPPORT / "state-maaend.json"
         self.state = load_state(self.state_path, datetime.now())
@@ -4863,6 +5065,7 @@ class MaaEndWatcher(Watcher):
         )
         self.pending_quit_slot = str(self.state.get("pending_quit_slot") or "")
         self.last_auto_check = 0.0
+        self.last_random_sync_check = 0.0
         self.last_update_check = 0.0
         self.keeper = KeepAwake()
         self.last_wake_attempt = 0.0
@@ -5092,6 +5295,8 @@ class MaaEndWatcher(Watcher):
 
     def tick(self, now: datetime) -> None:
         self._refresh_schedule(now)
+        self._update_effective_schedule(now)
+        self._check_random_schedule_sync(now)
         self._check_wake(now)
         self._check_app_update(now)
         self._check_auto_start(now)
@@ -5141,10 +5346,64 @@ class MaaEndWatcher(Watcher):
             return
         self.last_schedule_refresh = now
         try:
-            self.schedule = read_maaend_schedule(self.cfg)
+            self.base_schedule = read_maaend_schedule(self.cfg)
         except Exception as exc:  # noqa: BLE001
             log.warning("刷新终末地定时失败：%s", exc)
-        self._sync_schedule_times(now)
+        self._update_effective_schedule(now)
+
+    def _random_uses_stored_schedule(self) -> bool:
+        # launch 模式任务由 MXU 应用内定时触发，生效定时以已同步值为准；
+        # direct 模式由 Notify 自己触发，直接用当日随机值。
+        return str((self.cfg.get("maaend") or {}).get("start_mode") or "launch") == "launch"
+
+    def _check_random_schedule_sync(self, now: datetime) -> None:
+        """launch 模式：MaaEnd 空闲时把当日随机定时同步进 MXU 策略。
+
+        复用 sync_maaend_schedule（自带备份，MaaEnd 运行中会拒绝写入），
+        每 5 分钟重试一次；dry-run 只记日志。关闭开关后恢复基准定时。
+        """
+        section = self.cfg.get("maaend") or {}
+        if str(section.get("start_mode") or "launch") != "launch":
+            return
+        enabled = self._random_launch_enabled()
+        marker = self.state.get(self.random_marker_key) or {}
+        if not enabled and not marker.get("enabled"):
+            return
+        if enabled:
+            target = apply_random_launch(
+                self.base_schedule, now.strftime("%Y-%m-%d"), self.project, True
+            )
+        else:
+            target = self.base_schedule
+        if not target:
+            return
+        times = ["%02d:%02d" % item for item in target]
+        if marker.get("enabled") == enabled and marker.get("slots") == times:
+            return
+        if now.timestamp() - self.last_random_sync_check < 300:
+            return
+        self.last_random_sync_check = now.timestamp()
+        if self.dry_run:
+            log.info("dry-run 随机定时同步：%s", "、".join(times))
+            self.state[self.random_marker_key] = {
+                "enabled": enabled,
+                "slots": times,
+                "dry_run": True,
+            }
+            return
+        ok, message = sync_maaend_schedule(
+            self.cfg, target, instance_name=self.instance_name, restart=False
+        )
+        if not ok:
+            log.info("随机定时同步延后：%s", message)
+            return
+        self.state[self.random_marker_key] = {
+            "enabled": enabled,
+            "slots": times,
+            "date": now.strftime("%Y-%m-%d"),
+        }
+        self._save_state()
+        log.info("随机拉起：已%s%s", "同步" if enabled else "恢复", message)
 
     # -- 事件 --------------------------------------------------------------
 
@@ -6498,8 +6757,16 @@ def cmd_doctor(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
                     check=False,
                 )
         print(
-            "MAA 定时：%s"
-            % ", ".join("%02d:%02d" % item for item in read_schedule(cfg))
+            "MAA 定时：%s%s"
+            % (
+                ", ".join(
+                    "%02d:%02d" % item
+                    for item in effective_schedule_for(
+                        cfg, "maa", load_state(STATE_PATH, datetime.now())
+                    )
+                ),
+                "（随机拉起）" if random_launch_enabled(cfg, "maa") else "",
+            )
         )
     if "maaend" in projects:
         ok_end, path_end, error_end = check_maaend_access(cfg)
@@ -6513,12 +6780,18 @@ def cmd_doctor(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
             )
             print("MaaEnd 实例：%s" % (instance.name if instance else "未找到"))
             print(
-                "MaaEnd 定时：%s"
+                "MaaEnd 定时：%s%s"
                 % (
                     ", ".join(
-                        "%02d:%02d" % item for item in read_maaend_schedule(cfg)
+                        "%02d:%02d" % item
+                        for item in effective_schedule_for(
+                            cfg,
+                            "maaend",
+                            load_state(APP_SUPPORT / "state-maaend.json", datetime.now()),
+                        )
                     )
-                    or "未配置"
+                    or "未配置",
+                    "（随机拉起）" if random_launch_enabled(cfg, "maaend") else "",
                 )
             )
         ok = ok and ok_end
@@ -6656,8 +6929,9 @@ def _maaend_status(cfg: Dict[str, Any]) -> Dict[str, Any]:
         "access_path": access_path,
         "instance": instance,
         "schedule": [
-            "%02d:%02d" % item for item in read_maaend_schedule(cfg)
+            "%02d:%02d" % item for item in effective_schedule_for(cfg, "maaend", state)
         ],
+        "random_launch": random_launch_enabled(cfg, "maaend"),
         "active": active_payload,
         "last_run": state.get("last_run"),
     }
@@ -6667,7 +6941,7 @@ def cmd_status(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     projects = cfg.get("projects") or ["maa"]
     state = load_state(STATE_PATH, datetime.now())
     pid = _pid_for_maa(cfg)
-    schedule = read_schedule(cfg)
+    schedule = effective_schedule_for(cfg, "maa", state)
     active = Run.from_dict(state["active"]) if state.get("active") else None
     last = state.get("last_run")
     pending = state.get("pending") or []
@@ -6679,6 +6953,7 @@ def cmd_status(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
                     "maa_pid": pid,
                     "maa_running": pid is not None,
                     "schedule": ["%02d:%02d" % item for item in schedule],
+                    "random_launch": random_launch_enabled(cfg, "maa"),
                     "active": active.to_dict() if active else None,
                     "last_run": last,
                     "pending": len(pending),
@@ -6697,7 +6972,13 @@ def cmd_status(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         lines.append(
             "MAA 日志权限：%s" % ("OK" if access_ok else "DENIED (%s)" % access_path)
         )
-        lines.append("MAA 定时：%s" % ", ".join("%02d:%02d" % item for item in schedule))
+        lines.append(
+            "MAA 定时：%s%s"
+            % (
+                ", ".join("%02d:%02d" % item for item in schedule),
+                "（随机拉起）" if random_launch_enabled(cfg, "maa") else "",
+            )
+        )
         auto_start = bool(cfg["policy"].get("auto_start_maa", False))
         auto_quit = bool(cfg["policy"].get("auto_quit_maa", False))
         lines.append(
@@ -6757,8 +7038,11 @@ def cmd_status(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
         )
         lines.append("终末地实例：%s" % (summary["instance"] or "未找到"))
         lines.append(
-            "终末地定时：%s"
-            % (", ".join(summary["schedule"]) if summary["schedule"] else "未配置")
+            "终末地定时：%s%s"
+            % (
+                ", ".join(summary["schedule"]) if summary["schedule"] else "未配置",
+                "（随机拉起）" if summary.get("random_launch") else "",
+            )
         )
         if summary["active"]:
             counts = summary["active"].get("counts") or {}
@@ -6933,10 +7217,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def cmd_schedule(args: argparse.Namespace, cfg: Dict[str, Any]) -> int:
     projects = cfg.get("projects") or ["maa"]
-    slots = (
-        read_maaend_schedule(cfg)
-        if "maaend" in projects and "maa" not in projects
-        else read_schedule(cfg)
+    project = "maaend" if "maaend" in projects and "maa" not in projects else "maa"
+    state_path = APP_SUPPORT / "state-maaend.json" if project == "maaend" else STATE_PATH
+    slots = effective_schedule_for(
+        cfg, project, load_state(state_path, datetime.now())
     )
     print(json.dumps(["%02d:%02d" % item for item in slots], ensure_ascii=False))
     return 0
