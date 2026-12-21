@@ -10,7 +10,7 @@
 
 <p>
   <img alt="macOS" src="https://img.shields.io/badge/macOS-13%2B-111111?logo=apple&logoColor=white">
-  <img alt="版本" src="https://img.shields.io/badge/版本-1.2.4-2ea44f">
+  <img alt="版本" src="https://img.shields.io/badge/版本-1.2.5-2ea44f">
   <img alt="License" src="https://img.shields.io/badge/License-MIT-blue">
   <a href="https://github.com/BestJarvan/maa-notify/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/BestJarvan/maa-notify?label=release"></a>
 </p>
@@ -56,7 +56,7 @@ MaaNotify 是一个运行在 macOS 菜单栏里的小工具。它读取 MAA（�
 
 ### 1. 下载并安装
 
-打开 [最新版本下载页](https://github.com/BestJarvan/maa-notify/releases/latest)，下载带有 `.dmg` 的文件，例如 `MaaNotify-1.2.4.dmg`。
+打开 [最新版本下载页](https://github.com/BestJarvan/maa-notify/releases/latest)，下载带有 `.dmg` 的文件，例如 `MaaNotify-1.2.5.dmg`。
 
 1. 双击打开 DMG；
 2. 双击里面的“安装.command”；
