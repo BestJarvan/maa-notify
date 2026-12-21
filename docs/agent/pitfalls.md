@@ -3,7 +3,7 @@
 > 何时读：排查线上异常、评估改动风险，或处理 MaaEnd 定时、PlayCover、Sparkle 更新问题时。
 > 什么时候不用读：只是了解项目结构或查接口时。
 > 关键词：TCC、feed、锁屏、direct、launch、自动重启盲区、改定时不补报、PlayCover、Sparkle 签名、测试隔离、LaunchAgent。
-> 对应版本：1.2.5（2026-12-21）
+> 最后核对版本：1.2.5（2026-12-21）
 
 - **MAA 更新机制**：MAA 用 Sparkle（`SUFeedURL`、`SUAutomaticallyUpdate=1`），
   下载与安装有时需要重启 MAA 才生效；`asst.log` 的 `Version` 只在启动时写；

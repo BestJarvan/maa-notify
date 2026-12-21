@@ -3,7 +3,7 @@
 > 何时读：新增/修改配置键、排查用户设置不生效、查看环境变量和 CLI 参数时。
 > 什么时候不用读：只改日志解析或通知文案时。
 > 关键词：DEFAULT_CONFIG、config.json、ensureMenuConfig、policy 白名单、schedule_times、notify、feishu 迁移、MAA_NOTIFY_*。
-> 对应版本：1.2.5（2026-12-21）
+> 最后核对版本：1.2.5（2026-12-21）
 
 仓库里的 `config.json` 是本地私有开发配置，已被 gitignore，可能包含 Webhook、secret
 和个人路径；不要读取、展示、复制或提交其中的敏感值。

@@ -3,7 +3,7 @@
 > 何时读：找入口函数、改某段代码、不知道从哪个符号入手时。
 > 什么时候不用读：只查文件分工时（看 AGENTS.md 第 4 节的表）。
 > 关键词：DEFAULT_CONFIG、GuiTail、Watcher、MaaEndWatcher、build_report、send_feishu、restart_maa、cmd_*。
-> 对应版本：1.2.5（2026-12-21）
+> 最后核对版本：1.2.5（2026-12-21）
 
 `maa_notify.py` 里最常打交道的符号：
 

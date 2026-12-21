@@ -3,7 +3,7 @@
 > 何时读：排查状态文件、字段兼容、运行数据结构，或改 watcher 持久化时。
 > 什么时候不用读：只查内存状态机流程时（看 flows.md）。
 > 关键词：state.json、state-maaend.json、runs.jsonl、handled_slots、pending、iso()、只增键。
-> 对应版本：1.2.5（2026-12-21）
+> 最后核对版本：1.2.5（2026-12-21）
 
 | 路径 | 内容 |
 |---|---|

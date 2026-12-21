@@ -3,7 +3,7 @@
 > 何时读：发版、改版本号、查当前发布内容/发布状态、处理 Release 或 Sparkle appcast 时。
 > 什么时候不用读：日常 bug 修复还没到发版时（先看 docs/versioning.md 的版本规则）。
 > 关键词：VERSION、package.sh、release.yml、appcast.xml、SPARKLE_ED_PRIVATE_KEY、1.2.5、release notes、GitHub Actions。
-> 对应版本：1.2.5（2026-12-21）
+> 最后核对版本：1.2.5（2026-12-21）
 
 ## 当前版本与发布内容（1.2.5，2026-12-21）
 

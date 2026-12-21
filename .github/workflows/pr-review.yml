@@ -37,7 +37,7 @@ jobs:
       - name: 代码语法检查
         run: |
           echo "检查 Python 语法……"
-          python3 -m py_compile maa_notify.py tests/test_maa_notify.py
+          python3 -m py_compile maa_notify.py tests/*.py
           echo "检查 Shell 语法……"
           for file in install.sh install_menuapp.sh uninstall.sh uninstall_menuapp.sh menuapp/build.sh menuapp/package.sh scripts/make-appcast.sh 安装.command; do
             bash -n "$file"
@@ -78,6 +78,27 @@ jobs:
             dist/MaaNotify-*-sparkle.zip
           if-no-files-found: error
 
+  python39:
+    name: Python 3.9 兼容性测试
+    if: github.event.pull_request.draft == false
+    runs-on: macos-latest
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 配置 Python 3.9
+        # 3.9.13 是最后一个提供 darwin-arm64 构建的 3.9 版本；
+        # 写 "3.9" 会解析到只有 x64 包的新版本，在 ARM64 runner 上安装失败。
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.9.13"
+
+      - name: 运行 Python 3.9 测试
+        run: |
+          echo "开始运行 Python 3.9 兼容性测试……"
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v
+          echo "Python 3.9 测试通过。"
+
   security:
     name: 安全扫描
     if: github.event.pull_request.head.repo.full_name == github.repository
@@ -109,7 +130,7 @@ jobs:
 
   approve:
     name: 自动审批
-    needs: [verify, security]
+    needs: [verify, python39, security]
     if: >-
       success() &&
       github.event.pull_request.head.repo.full_name == github.repository
@@ -136,7 +157,7 @@ jobs:
 
   needs-fix:
     name: 标记未通过
-    needs: [verify, security]
+    needs: [verify, python39, security]
     if: >-
       failure() &&
       github.event.pull_request.head.repo.full_name == github.repository

@@ -2,8 +2,8 @@
 
 > 何时读：跑测试、加测试、CI 失败、真实日志测试 skip 时。
 > 什么时候不用读：只改文档或纯界面文案时。
-> 关键词：unittest、159 个测试、TestRealLogs、_asst_error_available、test-sparkle-update.sh、KEEP=1、build.sh、Swift 冒烟。
-> 对应版本：1.2.5（2026-12-21）
+> 关键词：unittest、TestRealLogs、_asst_error_available、test-sparkle-update.sh、KEEP=1、build.sh、Swift 冒烟。
+> 最后核对版本：1.2.5（2026-12-21）
 
 ```bash
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v

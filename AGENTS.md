@@ -8,7 +8,7 @@
 >
 > 协作会话通常会优先读取仓库根目录的 `AGENTS.md`；如果工具不会自动加载，
 > 请手动读取。架构、配置键或流程变化时更新对应的唯一事实来源；只有入口摘要、
-> 全局不变量或文档路由变化时才更新本文件。内容变多时按第 15 节拆分。
+> 全局不变量或文档路由变化时才更新本文件。内容变多时按第 14 节拆分。
 
 ## 1. 项目是什么
 
@@ -27,12 +27,12 @@ MaaEnd（终末地 / MXU）的无人值守运行：
 
 - 语言：Python 3.9+（只用标准库）+ Swift 5 / SwiftUI（无 Xcode 工程）
 - 平台：macOS 13+
-- 当前版本：`VERSION` = 1.2.5（2026-12-21 发布）
+- 当前版本：以 `VERSION` 为准；版本规则见 `docs/versioning.md`
 
 ## 2. 快速命令
 
 ```bash
-# 全量测试（当前 159 个）
+# 全量测试
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 
 # 单个测试类
@@ -51,6 +51,10 @@ python3 maa_notify.py --config config.json maaend-update --check --json
 ./scripts/test-sparkle-update.sh
 ```
 
+上面的 `--config config.json` 指向仓库里的本地私有配置，它已被 gitignore，新 clone 没有
+这个文件。不存在时先执行 `cp config.example.json config.json`，再把 `REPLACE_ME` 换成
+自己的值；不要把真实 Webhook 提交进仓库。
+
 以下命令会修改本机 App、配置、定时或运行中的进程；执行前必须确认目标并获得
 用户明确授权，优先先运行对应的 dry-run / check：
 
@@ -65,14 +69,16 @@ python3 maa_notify.py --config config.json restart-maa --json
 ```
 
 在受限的 workspace-write 沙箱里直接跑 `swiftc` 会因模块缓存目录不可写而失败。
-临时绕法（不要提交 `.tmp-swift-module-cache`）：
+绕法：模块缓存放到 `/tmp`（不要在仓库里建 `.tmp-swift-module-cache`），
+并且必须带上 Sparkle 的搜索路径，否则 `import Sparkle` 会报
+`no such module 'Sparkle'`：
 
 ```bash
-mkdir -p .tmp-swift-module-cache
-swiftc -O -swift-version 5 -module-cache-path .tmp-swift-module-cache \
-  -framework Cocoa -framework SwiftUI -o /tmp/MaaNotify \
+swiftc -O -swift-version 5 -module-cache-path /tmp/maa-notify-module-cache \
+  -F menuapp/vendor -framework Cocoa -framework SwiftUI -framework Sparkle \
+  -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
+  -o /tmp/MaaNotify \
   menuapp/MaaNotifyMenu.swift menuapp/SettingsView.swift menuapp/MenuPanelView.swift
-rm -rf .tmp-swift-module-cache
 ```
 
 ## 3. 架构总览
@@ -88,7 +94,7 @@ rm -rf .tmp-swift-module-cache
   │         ~/Library/Application\ Support/MaaNotify/app/maa_notify.py \
   │         --config ~/Library/Application\ Support/MaaNotify/menuapp/config.json \
   │         --state-dir ~/Library/Application\ Support/MaaNotify/menuapp/state watch
-  │  6. 读 state*/status.json 渲染菜单面板、设置窗口
+  │  6. 读 menuapp/status.json、state-maaend.json 渲染菜单面板、设置窗口
   ▼
 Python watcher（单进程，可同时跑 maa + maaend 两个 runtime）
   ├─ GuiTail：增量读 feed/gui.log、feed/asst.log（处理轮转、截断）
@@ -184,19 +190,10 @@ MAA 运行在 App Sandbox 容器里，launchd 下的 Python 直接读容器会�
 
 ## 9. 测试
 
-```bash
-PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
-```
-
-当前 159 个测试；测试结构、真实日志测试的轮转 skip 规则、Sparkle 端到端验证见
+测试命令见第 2 节；测试结构、真实日志测试的轮转 skip 规则、Sparkle 端到端验证见
 [docs/agent/testing.md](docs/agent/testing.md)。
 
-## 10. 1.2.5 发布内容（2026-12-21）
-
-1.2.5 的内容和发布状态见 [docs/agent/release.md](docs/agent/release.md)；
-历史版本见 `CHANGELOG.md`。`VERSION` 当前为 1.2.5（build 10205）。
-
-## 11. 已知坑 / 边界
+## 10. 已知坑 / 边界
 
 最容易踩的几条：TCC 决定 Python 只能读 `feed/`，不要直接读 MAA 容器；自动控制 MAA 默认关闭；
 Sparkle 私钥只在 GitHub Secret，不要重新生成；真实日志测试失败先确认是否日志轮转。
@@ -204,7 +201,7 @@ Sparkle 私钥只在 GitHub Secret，不要重新生成；真实日志测试失�
 完整清单（MaaEnd 定时、PlayCover 路径、签名、测试隔离等）见
 [docs/agent/pitfalls.md](docs/agent/pitfalls.md)。
 
-## 12. 文档索引
+## 11. 文档索引
 
 | 文档 | 内容 |
 |---|---|
@@ -219,16 +216,18 @@ Sparkle 私钥只在 GitHub Secret，不要重新生成；真实日志测试失�
 | `docs/maaend-schedule-pitfall.md` | 定时同步踩坑 |
 | `docs/maaend-upstream-workarounds.md` | 上游问题与临时兜底（含清理条件） |
 | `docs/maaend-verify.md` | 终末地验证清单 |
+| `docs/release-notes-<版本>.md` | 各版本的 GitHub Release 说明，发布 CI 按 `VERSION` 读取 |
 | `docs/settings-tabs-plan.md` | 设置窗口改版方案 |
 | `docs/agent/symbols.md` | maa_notify.py 符号速查 |
 | `docs/agent/flows.md` | 启动、运行判定、更新重启流程 |
 | `docs/agent/config.md` | 配置字段、环境变量、CLI 参数 |
 | `docs/agent/state.md` | 状态与运行数据 |
 | `docs/agent/testing.md` | 测试结构、真实日志测试、Sparkle 验证 |
-| `docs/agent/release.md` | 发布流程、1.2.5 内容与状态 |
+| `docs/agent/release.md` | 发布流程、当前版本内容与发布状态 |
 | `docs/agent/pitfalls.md` | 已知坑 / 边界 |
+| `docs/agent/doc-organization.md` | 文档组织规则（微型 RAG、详情路由表、文件模板） |
 
-## 13. 发布
+## 12. 发布
 
 ```bash
 # 1. 改 VERSION
@@ -236,68 +235,30 @@ Sparkle 私钥只在 GitHub Secret，不要重新生成；真实日志测试失�
 # 3. ./menuapp/package.sh
 ```
 
-推送 main 后 CI 构建并发布 Release；版本规则见 `docs/versioning.md`；完整发布步骤见
-[docs/agent/release.md](docs/agent/release.md)。
+推送 main 后 CI 构建并发布 Release；版本规则见 `docs/versioning.md`。完整发布步骤、
+当前版本的内容与发布状态见 [docs/agent/release.md](docs/agent/release.md)，历史版本见
+`CHANGELOG.md`。
 
-## 14. 新会话开工清单
+## 13. 新会话开工清单
 
 1. `pwd` + `git status --short`：确认在 `/Users/jarvan/git/maa-notify`，并了解
    当前未提交改动；
-2. 读本文件 + `README.md` / `README-DEVELOPMENT.md` 的相关章节；需要细节时按第 15 节
-   的路由只读相关的 `docs/agent/*.md` / `docs/*.md`；
+2. 读本文件 + `README.md` / `README-DEVELOPMENT.md` 的相关章节；需要细节时按第 11 节
+   的文档索引只读相关的 `docs/agent/*.md` / `docs/*.md`；
 3. 跑测试拿基线；真实日志测试失败先核对是否轮转导致；
 4. 改动前先确认是否有正在进行的 WIP，避免覆盖；
 5. 新增配置键 / 命令 / 自动操作时，按第 8 节同步所有入口；
 6. 完成后：跑全量测试 + 编译 Swift；更新对应的唯一事实来源，必要时再更新 README、
-   本文件或详情路由；
+   本文件或文档索引；
 7. 不要在未确认的情况下真正重启用户的 MAA 或安装 MaaEnd 更新（用 `--dry-run`）。
 
-## 15. 文档组织：入口摘要 + 微型 RAG
+## 14. 文档组织：入口摘要 + 微型 RAG
 
-- `AGENTS.md` 只放**入口摘要和路由**：项目是什么、快速命令、全局不变量、接口总览、
-  故障速查。它应保持短小，详情放入按主题拆分的文档。
-- 体积控制：全文**控制在 32 KB 以内**；某节超过约 60 行，或全文超过 32 KB 时，
-  把该节的长流程、长清单、版本细节、排障案例移到 `docs/agent/<主题>.md`，
-  本文件只留 3~8 行摘要 + 链接 + 关键词。
-- `docs/agent/` 下每个文件是一个**微型 RAG 单元**：
-  - 一个主题一个文件，文件名英文小写连字符，如 `docs/agent/log-rotation.md`；
-  - 文件开头 3~5 行写清：`何时读`、`什么时候不用读`、`关键词`（中文、英文、
-    报错原文、节点名、日志片段都能命中）、`对应版本/日期`；
-  - 正文只写该主题的事实、流程、命令、排障步骤和测试名，不重复 AGENTS.md 的全局约定；
-  - 用相对链接互相引用（`../maaend-log-notes.md`）。
-- 本文件的详情路由表（新增详情文件时登记）：
-
-| 主题 | 详情文件 | 什么时候读 | 关键词 |
-|---|---|---|---|
-| 文档组织约定 | 本文件第 15 节 | 新增/拆分文档时 | 微型 RAG、入口摘要 |
-| 符号速查 | `docs/agent/symbols.md` | 找函数 / 改代码入口时 | DEFAULT_CONFIG、GuiTail、Watcher、MaaEndWatcher |
-| 关键流程 | `docs/agent/flows.md` | 改状态机 / 启动 / 更新重启时 | 单实例、tick、Run、_finalize、pending_restart |
-| 配置 | `docs/agent/config.md` | 加配置键 / 排查设置不生效 | DEFAULT_CONFIG、ensureMenuConfig、policy、MAA_NOTIFY_ |
-| 状态与数据 | `docs/agent/state.md` | 查 state 文件 / 持久化字段 | state.json、runs.jsonl、handled_slots、兼容 |
-| 测试 | `docs/agent/testing.md` | 跑测试 / CI 失败 / 加测试 | unittest、TestRealLogs、test-sparkle-update.sh |
-| 发布 | `docs/agent/release.md` | 发版 / 查发布内容 / Release 问题 | VERSION、package.sh、appcast.xml、Sparkle |
-| 已知坑 | `docs/agent/pitfalls.md` | 线上异常 / 评估风险 | TCC、锁屏、direct、PlayCover、测试隔离 |
-
-- 检索方式：先看本页和 §12 文档索引，再按任务关键词/报错选择相关文件；复杂任务
-  可以同时读取多个详情文件，不要求机械限制数量。
-- 维护：改细节改对应的唯一事实来源；改全局约定、开工清单、路由才改本文件；新增详情文件要同时
-  登记到上面的路由表和 §12 文档索引。
-- 详情文件模板：
-
-```markdown
-# <主题>
-
-> 何时读：<具体场景>
-> 什么时候不用读：<可选>
-> 关键词：<中文 / English / 报错原文 / 节点名>
-> 对应版本：1.2.x（YYYY-MM-DD）
-
-## 结论 / 规则
-...
-## 流程 / 排障步骤
-...
-## 相关测试
-...
-```
-
-当前 `AGENTS.md` 约 15 KB；超过 32 KB 时按上述方式继续拆分。
+- `AGENTS.md` 只放**入口摘要和路由**，全文控制在 32 KB 以内；某节超过约 60 行时，
+  把长流程、长清单、版本细节、排障案例移到 `docs/agent/<主题>.md`，这里只留摘要 + 链接。
+- 会变动的数字（测试数、版本号、日期、build 号、文件体积）不要写进本文件，
+  只写在对应的唯一事实来源里（测试数见 `testing.md`，版本见 `VERSION` 和 `release.md`）。
+- `docs/agent/` 下一个主题一个文件，文件开头写清 `何时读`、`什么时候不用读`、
+  `关键词`、`最后核对版本`；新增详情文件要同时登记到第 11 节的文档索引。
+- 完整规则、详情路由表和文件模板见
+  [docs/agent/doc-organization.md](docs/agent/doc-organization.md)。

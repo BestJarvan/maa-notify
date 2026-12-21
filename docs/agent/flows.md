@@ -3,7 +3,7 @@
 > 何时读：改状态机、启动流程、更新提醒，或排查某次运行为什么没有判对时。
 > 什么时候不用读：只改界面/文档，或只查某个具体符号时。
 > 关键词：单实例、MirrorEngine、GuiTail、Run、TaskState、_finalize、handled_slots、pending_restart、更新提醒、startWatcher、Sparkle。
-> 对应版本：1.2.5（2026-12-21）
+> 最后核对版本：1.2.5（2026-12-21）
 
 ### 5.1 菜单栏 App 启动
 
