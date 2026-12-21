@@ -24,12 +24,12 @@ MaaEnd（终末地 / MXU）的无人值守运行：
 
 - 语言：Python 3.9+（只用标准库）+ Swift 5 / SwiftUI（无 Xcode 工程）
 - 平台：macOS 13+
-- 当前版本：`VERSION` = 1.2.4（2026-12-15 发布）
+- 当前版本：`VERSION` = 1.2.5（2026-12-21 发布）
 
 ## 2. 快速命令
 
 ```bash
-# 全量测试（当前 153 个）
+# 全量测试（当前 159 个）
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 
 # 单个测试类
@@ -153,6 +153,7 @@ MAA 运行在 App Sandbox 容器里，launchd 下的 Python 直接读容器会�
 
 ### 5.1 菜单栏 App 启动
 
+0. 单实例保护：`applicationDidFinishLaunching` 先检查同 bundle id 是否已有实例；有则激活它并退出自己，避免 LaunchAgent（登录/kickstart）与手动 `open`/Sparkle 重启同时拉起两个副本，出现两个菜单栏图标和两个 watcher；
 1. `applicationDidFinishLaunching` 建目录、读 `settings.json`、装状态栏图标；
 2. `bootstrap()` 解析 security bookmark / `MAA_NOTIFY_SOURCE_DIR`；
 3. `syncBundledRuntime()` 把 App 包内 `Contents/Resources/maa_notify.py`
@@ -289,7 +290,7 @@ CLI 全局参数：`--config`、`--dry-run`、`--verbose`、`--state-dir`。
 PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 ```
 
-- 目前 153 个测试；纯标准库，临时目录 + `unittest.mock`；
+- 目前 159 个测试；纯标准库，临时目录 + `unittest.mock`；
 - 常用模式：`object.__new__(mn.Watcher)` 构造轻量 watcher、patch `STATE_PATH`、
   patch `subprocess.run`、`tempfile.TemporaryDirectory`；
 - 更新提醒测试在 `TestUpdateNotification` / `TestUpdateRestartWiring`；
@@ -304,24 +305,22 @@ PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 -m unittest discover -s tests -v
 - Swift 没有单元测试，靠 `build.sh` 编译 + 手动冒烟；编译后至少验证设置窗口和
   菜单面板能打开。
 
-## 10. 1.2.4 发布内容（2026-12-15）
+## 10. 1.2.5 发布内容（2026-12-21）
 
 本次发布包含：
 
-- **MaaEnd 日志读取**：`GuiTail` 保持只读 fd，轮转时先读完旧文件；原地截断时
-  按时间戳从最新 `.bak.*`（含 gz）补读，同毫秒事件保留，补读失败不再让 watcher 崩掉；
-- **MaaEnd 任务清单**：缓存先于 `run_start` 到达的 `task_spec`，按 `任务[i]` 序号
-  重排（含 watcher 启动接管），修复任务顺序错乱与卡 pending；
-- **改定时不补报**：`state.schedule_times` 记录当前定时，新增且今天已过的时段
-  直接标成 `ignored`；
-- **direct 模式**：锁屏照常触发；窗口激活只在 `launch` 模式下执行，避免
-  direct/monitor 隐式拉起 MaaEnd；
-- **展示修复**：0 秒任务也显示耗时；dry-run 下不激活 MaaEnd 窗口；
-- 测试隔离：MaaEnd 测试默认不激活窗口 / 不唤醒屏幕，避免误拉起本机 App。
+- **任务跳过显示**：按 MXU 实例配置的 `*Schedule` 勾选判断，当天不在执行日的
+  0 秒完成任务在报告和飞书卡片里显示「任务跳过」，不再显示 `0s`；
+- **日志轮转补读加固**：备份未写完/正在压缩时保留 pending 下个 tick 重试；
+  补读额外保留备份最后 300 行；适配 MaaFramework 先写 `.log.gz.<时间>.tmp`
+  再改名的轮转方式；补读窗口放宽到 `last_ts` 前 3 秒；
+- **单实例保护**：菜单栏 App 启动时若已有同 bundle id 实例，激活它并退出自己，
+  避免两个菜单栏图标和两个 watcher；
+- **补读诊断日志**：记录 cutoff、备份最后时间、命中行数和尾部兜底行数。
 
 发布状态：
 
-- `VERSION` 已升到 1.2.4（`CFBundleVersion` 10204）；
+- `VERSION` 已升到 1.2.5（`CFBundleVersion` 10205）；
 - `SPARKLE_ED_PRIVATE_KEY` 已配置为仓库级 GitHub Secret（2026-12-09）；
 - 线上验证：推送 main 后 CI 生成 zip/dmg/sparkle zip + `appcast.xml`；
 - **1.2.0 及更早用户必须手动安装一次 1.2.1+** 才能进入自动更新链；

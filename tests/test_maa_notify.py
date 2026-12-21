@@ -571,6 +571,29 @@ class TestReportAndCard(unittest.TestCase):
         self.assertEqual(mn.fmt_duration(2304), "38m24s")
         self.assertEqual(mn.fmt_duration(3960), "1h06m")
 
+    def test_skipped_task_label(self):
+        """按周期跳过的任务不是 0s，显示「任务跳过」。"""
+        run = mn.Run.create(
+            "2026-11-23T07:02", dt("2026-11-23 07:02"), expected_fight_twice()
+        )
+        for index, task in enumerate(run.tasks):
+            task.begin(dt("2026-11-23 07:02"))
+            task.complete(
+                dt("2026-11-23 07:02") if index == 0 else dt("2026-11-23 07:03")
+            )
+        run.tasks[0].skipped = True
+        run.end_time = dt("2026-11-23 07:40")
+        run.status = "success"
+        report = mn.build_report(run, self.cfg())
+        text = mn.build_text_report(report)
+        state_line = next(line for line in text.splitlines() if "开始唤醒" in line)
+        self.assertIn("任务跳过", state_line)
+        self.assertNotIn("0s", state_line)
+        payload = mn.build_feishu_payload(report, self.cfg())
+        content = payload["card"]["elements"][0]["text"]["content"]
+        state_line = next(line for line in content.splitlines() if "开始唤醒" in line)
+        self.assertIn("任务跳过", state_line)
+
     def test_zero_duration_is_shown(self):
         """0 秒任务（如协议空间按周期跳过）也要显示耗时，不能静默省略。"""
         run = mn.Run.create(
@@ -1154,6 +1177,112 @@ class TestGuiTailRotation(unittest.TestCase):
             self.assertEqual(
                 tail.read_new(), ["[2026-12-15 12:00:02.000][INF] next"]
             )
+
+    def test_truncate_recovers_out_of_order_lines(self):
+        """行时间戳交错时，last_ts 之前几秒内、但实际未读的事件也要补回来。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "maafw.log"
+            path.write_text(
+                "[2026-12-16 12:38:42.797][INF] leave\n", encoding="utf-8"
+            )
+            tail = mn.GuiTail(path)
+            self.assertEqual(tail.read_new(), ["[2026-12-16 12:38:42.797][INF] leave"])
+            backup = Path(tmp) / "maafw.bak.2026.12.16-12.38.42.798.log.gz"
+            with gzip.open(backup, "wt", encoding="utf-8") as fh:
+                fh.write(
+                    "[2026-12-16 12:38:42.787][INF] !!!OnEventNotify!!! "
+                    "Tasker.Task.Failed AutoStockStapleSchedule\n"
+                )
+                fh.write("[2026-12-16 12:38:42.797][INF] leave\n")
+            path.write_text(
+                "[2026-12-16 12:38:43.000][INF] next\n", encoding="utf-8"
+            )
+            recovered = tail.read_new()
+            self.assertIn(
+                "[2026-12-16 12:38:42.787][INF] !!!OnEventNotify!!! "
+                "Tasker.Task.Failed AutoStockStapleSchedule",
+                recovered,
+            )
+
+    def test_truncate_waits_for_backup_completion(self):
+        """轮转的 gz 还没写完时补读失败，不丢事件，下个 tick 备份写完后再补回。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "maafw.log"
+            path.write_text(
+                "[2026-12-17 12:40:15.900][INF] a\n"
+                "[2026-12-17 12:40:16.000][INF] b\n",
+                encoding="utf-8",
+            )
+            tail = mn.GuiTail(path)
+            self.assertEqual(len(tail.read_new()), 2)
+            backup = Path(tmp) / "maafw.bak.2026.12.17-12.40.16.380.log.gz"
+            with gzip.open(backup, "wt", encoding="utf-8") as fh:
+                fh.write("[2026-12-17 12:40:16.100][INF] done\n")
+            data = backup.read_bytes()
+            backup.write_bytes(data[:-8])  # 去掉 gzip 尾部，模拟还在压缩
+            path.write_text(
+                "[2026-12-17 12:40:16.500][INF] next\n", encoding="utf-8"
+            )
+            first = tail.read_new()
+            self.assertNotIn("[2026-12-17 12:40:16.100][INF] done", first)
+            with gzip.open(backup, "wt", encoding="utf-8") as fh:
+                fh.write("[2026-12-17 12:40:16.100][INF] done\n")
+            second = tail.read_new()
+            self.assertIn("[2026-12-17 12:40:16.100][INF] done", second)
+
+    def test_truncate_recovers_backup_tail_when_cutoff_late(self):
+        """cutoff 落在备份事件之后时，靠最后 300 行兜底把完成事件捞回来。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "maafw.log"
+            path.write_text(
+                "[2026-12-18 12:54:05.900][INF] live-late\n", encoding="utf-8"
+            )
+            tail = mn.GuiTail(path)
+            self.assertEqual(
+                tail.read_new(), ["[2026-12-18 12:54:05.900][INF] live-late"]
+            )
+            backup = Path(tmp) / "maafw.bak.2026.12.18-12.54.05.886.log.gz"
+            with gzip.open(backup, "wt", encoding="utf-8") as fh:
+                fh.write("[2026-12-18 12:54:05.800][INF] old\n")
+                fh.write(
+                    "[2026-12-18 12:54:05.885][INF] "
+                    "complete-AutoEssenceSchedule\n"
+                )
+            path.write_text(
+                "[2026-12-18 12:54:05.950][INF] next\n", encoding="utf-8"
+            )
+            self.assertIn(
+                "[2026-12-18 12:54:05.885][INF] complete-AutoEssenceSchedule",
+                tail.read_new(),
+            )
+
+    def test_truncate_waits_for_tmp_backup_to_be_renamed(self):
+        """MaaFramework 先写 .gz.<ts>.tmp 再改名；不要读 .tmp，也不丢轮转事件。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "maafw.log"
+            path.write_text(
+                "[2026-12-19 12:39:40.380][INF] x\n"
+                "[2026-12-19 12:39:40.388][INF] y\n",
+                encoding="utf-8",
+            )
+            tail = mn.GuiTail(path)
+            tail.read_new()
+            stamp = "2026.12.19-12.39.40.688"
+            tmp_file = (
+                Path(tmp)
+                / ("maafw.bak.%s.log.gz.2026.12.19-12.39.40.876.tmp" % stamp)
+            )
+            final = Path(tmp) / ("maafw.bak.%s.log.gz" % stamp)
+            with gzip.open(tmp_file, "wt", encoding="utf-8") as fh:
+                fh.write("[2026-12-19 12:39:40.687][INF] Outpost done\n")
+            path.write_text(
+                "[2026-12-19 12:39:40.900][INF] next\n", encoding="utf-8"
+            )
+            first = tail.read_new()
+            self.assertNotIn("[2026-12-19 12:39:40.687][INF] Outpost done", first)
+            tmp_file.rename(final)
+            second = tail.read_new()
+            self.assertIn("[2026-12-19 12:39:40.687][INF] Outpost done", second)
 
     def test_seek_end_ignores_existing_content(self):
         with tempfile.TemporaryDirectory() as tmp:
