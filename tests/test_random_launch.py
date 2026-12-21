@@ -179,6 +179,17 @@ class TestWatcherEffective(unittest.TestCase):
         watcher._update_effective_schedule(dt("2026-12-21 06:00:02"))
         self.assertEqual(watcher.schedule, [(7, 0)])
 
+    def test_toggle_off_pending_writeback_follows_stored(self):
+        # 关闭开关但基准尚未写回 MAA（MAA 一直在运行）：
+        # 监控必须继续跟随已存储的随机值，避免误报漏跑
+        watcher = fake_watcher(cfg=make_cfg())
+        watcher.state["random_schedule_written"] = {
+            "enabled": True,
+            "slots": ["06:41"],
+        }
+        watcher._update_effective_schedule(dt("2026-12-21 06:00:00"))
+        self.assertEqual(watcher.schedule, [(6, 41)])
+
     def test_stored_schedule_wins_until_write(self):
         watcher = fake_watcher(cfg=make_cfg(maa={"random_launch": True}))
         watcher.state["random_schedule_written"] = {
@@ -207,7 +218,9 @@ class TestMaaRandomWrite(unittest.TestCase):
             with mock.patch.object(watcher, "_save_state"):
                 with mock.patch.object(mn, "write_maa_schedule") as write:
                     watcher._check_random_schedule_write(now)
-                    write.assert_called_once_with(watcher.cfg, expected, restart=False)
+                    write.assert_called_once_with(
+                        watcher.cfg, expected, restart=False, require_idle=True
+                    )
                     # 同一天第二次 tick 不重复写
                     watcher._check_random_schedule_write(dt("2026-12-21 00:06:00"))
                     self.assertEqual(write.call_count, 1)
@@ -257,7 +270,9 @@ class TestMaaRandomWrite(unittest.TestCase):
             with mock.patch.object(watcher, "_save_state"):
                 with mock.patch.object(mn, "write_maa_schedule") as write:
                     watcher._check_random_schedule_write(dt("2026-12-21 10:00:00"))
-                    write.assert_called_once_with(watcher.cfg, [(7, 0)], restart=False)
+                    write.assert_called_once_with(
+                        watcher.cfg, [(7, 0)], restart=False, require_idle=True
+                    )
         self.assertFalse(watcher.state["random_schedule_written"]["enabled"])
         self.assertNotIn("random_base_schedule", watcher.state)
 
@@ -266,6 +281,51 @@ class TestMaaRandomWrite(unittest.TestCase):
         with mock.patch.object(mn, "write_maa_schedule") as write:
             watcher._check_random_schedule_write(dt("2026-12-21 10:00:00"))
             write.assert_not_called()
+
+    def test_dry_run_marker_does_not_block_real_write(self):
+        # dry-run 留下的同日标记不能阻止真实 watcher 写入
+        watcher = fake_watcher(cfg=make_cfg(maa={"random_launch": True}))
+        expected = mn.apply_random_launch([(7, 0)], "2026-12-21", "maa", True)
+        watcher.state["random_schedule_written"] = {
+            "enabled": True,
+            "slots": ["%02d:%02d" % s for s in expected],
+            "dry_run": True,
+        }
+        with mock.patch.object(watcher, "_maa_running", return_value=False):
+            with mock.patch.object(watcher, "_save_state"):
+                with mock.patch.object(mn, "write_maa_schedule") as write:
+                    watcher._check_random_schedule_write(dt("2026-12-21 00:05:00"))
+                    write.assert_called_once()
+        self.assertNotIn("dry_run", watcher.state["random_schedule_written"])
+
+    def test_disable_with_dry_run_marker_clears_without_write(self):
+        watcher = fake_watcher(cfg=make_cfg())
+        watcher.state["random_schedule_written"] = {
+            "enabled": True,
+            "slots": ["06:41"],
+            "dry_run": True,
+        }
+        watcher.state["random_base_schedule"] = ["07:00"]
+        with mock.patch.object(watcher, "_save_state"):
+            with mock.patch.object(mn, "write_maa_schedule") as write:
+                watcher._check_random_schedule_write(dt("2026-12-21 10:00:00"))
+                write.assert_not_called()
+        self.assertNotIn("random_schedule_written", watcher.state)
+        self.assertNotIn("random_base_schedule", watcher.state)
+
+    def test_write_maa_schedule_require_idle_rejects_running(self):
+        cfg = make_cfg()
+        with mock.patch.object(mn, "maa_process_running", return_value=True):
+            with mock.patch.object(mn, "write_json_atomic"):
+                with mock.patch.object(
+                    mn.subprocess, "check_output", side_effect=RuntimeError("skip")
+                ):
+                    with mock.patch.object(mn.subprocess, "run") as run:
+                        with self.assertRaises(RuntimeError):
+                            mn.write_maa_schedule(
+                                cfg, [(7, 0)], restart=False, require_idle=True
+                            )
+                        run.assert_not_called()
 
 
 class TestMaaEndRandom(unittest.TestCase):
@@ -333,6 +393,36 @@ class TestMaaEndRandom(unittest.TestCase):
             watcher._check_random_schedule_sync(dt("2026-12-21 00:05:00"))
             sync.assert_not_called()
         self.assertTrue(watcher.state["random_schedule_synced"]["dry_run"])
+
+    def test_launch_dry_run_marker_does_not_block_real_sync(self):
+        watcher = self.fake_end(mode="launch")
+        watcher.base_schedule = [(7, 5)]
+        expected = mn.apply_random_launch([(7, 5)], "2026-12-21", "maaend", True)
+        watcher.state["random_schedule_synced"] = {
+            "enabled": True,
+            "slots": ["%02d:%02d" % s for s in expected],
+            "dry_run": True,
+        }
+        with mock.patch.object(watcher, "_save_state"):
+            with mock.patch.object(
+                mn, "sync_maaend_schedule", return_value=(True, "ok")
+            ) as sync:
+                watcher._check_random_schedule_sync(dt("2026-12-21 00:05:00"))
+                sync.assert_called_once()
+        self.assertNotIn("dry_run", watcher.state["random_schedule_synced"])
+
+    def test_launch_disable_with_dry_run_marker_clears_without_sync(self):
+        watcher = self.fake_end(mode="launch", random_launch=False)
+        watcher.state["random_schedule_synced"] = {
+            "enabled": True,
+            "slots": ["06:40"],
+            "dry_run": True,
+        }
+        with mock.patch.object(watcher, "_save_state"):
+            with mock.patch.object(mn, "sync_maaend_schedule") as sync:
+                watcher._check_random_schedule_sync(dt("2026-12-21 10:00:00"))
+                sync.assert_not_called()
+        self.assertNotIn("random_schedule_synced", watcher.state)
 
     def test_monitor_mode_ignores_random(self):
         watcher = self.fake_end(mode="monitor")

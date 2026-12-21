@@ -1209,7 +1209,7 @@ def effective_schedule_for(
     uses_stored = project == "maa" or (
         str((cfg.get("maaend") or {}).get("start_mode") or "launch") == "launch"
     )
-    if enabled and uses_stored:
+    if uses_stored:
         key = "random_schedule_written" if project == "maa" else "random_schedule_synced"
         marker = state.get(key) or {}
         stored = parse_schedule_times(marker.get("slots") or [])
@@ -1383,12 +1383,17 @@ def current_maa_schedule(cfg: Dict[str, Any]) -> Any:
 
 
 def write_maa_schedule(
-    cfg: Dict[str, Any], slots: List[Tuple[int, int]], restart: bool = True
+    cfg: Dict[str, Any],
+    slots: List[Tuple[int, int]],
+    restart: bool = True,
+    require_idle: bool = False,
 ) -> List[Dict[str, Any]]:
     """写入 MAA 的 MAAScheduledDailyTaskTimer。
 
     会先备份当前值；如果 MAA 正在运行，先退出，写入后再启动。
     这是控制 MAA 的操作，CLI/UI 必须让用户确认。
+    require_idle=True 时（随机拉起自动写入）MAA 正在运行则直接拒绝，
+    绝不退出 MAA，避免打断正在跑的任务。
     """
     slots = sorted(set((int(h), int(m)) for h, m in slots))
     if not slots:
@@ -1420,6 +1425,8 @@ def write_maa_schedule(
     )
 
     was_running = maa_process_running(cfg) is True
+    if require_idle and was_running:
+        raise RuntimeError("MAA 正在运行，本次不写入定时")
     if was_running:
         quit_proc = subprocess.run(
             [
@@ -3881,7 +3888,6 @@ class Watcher:
         self.feishu_ready = feishu_configured(cfg)
         self.dry_run = dry_run or bool(cfg.get("runtime", {}).get("dry_run"))
         self.expected = load_expected_tasks(cfg)
-        self.base_schedule = read_schedule(cfg)
         self.state_path = STATE_PATH
         self.state = load_state(self.state_path, datetime.now())
         self.installed_at = parse_iso(self.state.get("installed_at")) or datetime.now()
@@ -4329,14 +4335,15 @@ class Watcher:
         effective = apply_random_launch(
             self.base_schedule, now.strftime("%Y-%m-%d"), self.project, enabled
         )
-        if enabled and self._random_uses_stored_schedule():
+        # 只要目标应用里还存着随机值（含关闭开关后尚未写回基准的窗口），
+        # 监控就跟随已存储值，避免触发时刻与监控时段错位导致误报。
+        if self._random_uses_stored_schedule():
             marker = self.state.get(self.random_marker_key) or {}
             stored = parse_schedule_times(marker.get("slots") or [])
             if marker.get("enabled") and stored and not marker.get("dry_run"):
                 effective = stored
-        if effective != self.schedule:
-            self.schedule = effective
-            self._sync_schedule_times(now)
+        self.schedule = effective
+        self._sync_schedule_times(now)
 
     def _check_random_schedule_write(self, now: datetime) -> None:
         """随机拉起：MAA 空闲时把当日随机定时写进 MAA；关闭开关后恢复基准。
@@ -4348,6 +4355,12 @@ class Watcher:
         marker = self.state.get(self.random_marker_key) or {}
         if not enabled and not marker.get("enabled"):
             return
+        if not enabled and marker.get("dry_run"):
+            # dry-run 从未真正写入，关闭开关时只清标记，不动 MAA 配置
+            self.state.pop(self.random_marker_key, None)
+            self.state.pop("random_base_schedule", None)
+            self._save_state()
+            return
         if enabled:
             target = apply_random_launch(
                 self.base_schedule, now.strftime("%Y-%m-%d"), self.project, True
@@ -4357,7 +4370,11 @@ class Watcher:
         if not target:
             return
         times = ["%02d:%02d" % item for item in target]
-        if marker.get("enabled") == enabled and marker.get("slots") == times:
+        if (
+            marker.get("enabled") == enabled
+            and marker.get("slots") == times
+            and not marker.get("dry_run")
+        ):
             return
         if now.timestamp() - self.last_random_write_check < 300:
             return
@@ -4374,7 +4391,7 @@ class Watcher:
             }
             return
         try:
-            write_maa_schedule(self.cfg, target, restart=False)
+            write_maa_schedule(self.cfg, target, restart=False, require_idle=True)
         except Exception as exc:  # noqa: BLE001
             log.warning("随机定时写入失败，稍后重试：%s", exc)
             return
@@ -5369,6 +5386,11 @@ class MaaEndWatcher(Watcher):
         marker = self.state.get(self.random_marker_key) or {}
         if not enabled and not marker.get("enabled"):
             return
+        if not enabled and marker.get("dry_run"):
+            # dry-run 从未真正同步，关闭开关时只清标记，不动 MXU 配置
+            self.state.pop(self.random_marker_key, None)
+            self._save_state()
+            return
         if enabled:
             target = apply_random_launch(
                 self.base_schedule, now.strftime("%Y-%m-%d"), self.project, True
@@ -5378,7 +5400,11 @@ class MaaEndWatcher(Watcher):
         if not target:
             return
         times = ["%02d:%02d" % item for item in target]
-        if marker.get("enabled") == enabled and marker.get("slots") == times:
+        if (
+            marker.get("enabled") == enabled
+            and marker.get("slots") == times
+            and not marker.get("dry_run")
+        ):
             return
         if now.timestamp() - self.last_random_sync_check < 300:
             return
