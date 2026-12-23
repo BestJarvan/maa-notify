@@ -1032,7 +1032,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 ? "还没有选择 MAA 目录。"
                 : (webhookConfigured()
                     ? "配置保存在本机，Webhook 不会上传。"
-                    : "未配置消息机器人：只更新菜单和日志，不发送通知。")
+                    : "未配置消息机器人：只更新菜单和日志，不发送通知。"),
+            maaRandomLaunch: (base["maa"] as? [String: Any])?["random_launch"] as? Bool ?? false,
+            maaendRandomLaunch: maaend["random_launch"] as? Bool ?? false
         )
     }
 
@@ -1057,6 +1059,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.maaendInstance = fresh.maaendInstance
         model.maaendStartMode = fresh.maaendStartMode
         model.maaendScheduleTimes = fresh.maaendScheduleTimes
+        model.maaRandomLaunch = fresh.maaRandomLaunch
+        model.maaendRandomLaunch = fresh.maaendRandomLaunch
         model.instanceSchedules = fresh.instanceSchedules
         model.instances = fresh.instances
         model.maaSchedule = fresh.maaSchedule
@@ -1158,6 +1162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             maa["schedule_times"] = times
         }
+        maa["random_launch"] = model.maaRandomLaunch
         base["maa"] = maa
 
         var policy = base["policy"] as? [String: Any] ?? [:]
@@ -1199,6 +1204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             maaend["schedule_times"] = endTimes
         }
+        maaend["random_launch"] = model.maaendRandomLaunch
         base["maaend"] = maaend
         writeJSON(base, to: kBaseConfig)
 

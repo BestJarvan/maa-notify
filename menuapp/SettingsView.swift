@@ -36,6 +36,8 @@ final class SettingsModel: ObservableObject {
     @Published var maaendInstance: String
     @Published var maaendStartMode: String
     @Published var maaendScheduleTimes: [String]
+    @Published var maaRandomLaunch: Bool
+    @Published var maaendRandomLaunch: Bool
     @Published var instanceSchedules: [String: [String]]
     @Published var instances: [String]
     @Published var maaSchedule: String
@@ -66,7 +68,9 @@ final class SettingsModel: ObservableObject {
         instances: [String],
         maaSchedule: String,
         folderPath: String,
-        status: String
+        status: String,
+        maaRandomLaunch: Bool = false,
+        maaendRandomLaunch: Bool = false
     ) {
         self.provider = provider
         self.webhook = webhook
@@ -86,6 +90,8 @@ final class SettingsModel: ObservableObject {
         self.maaendInstance = maaendInstance
         self.maaendStartMode = maaendStartMode
         self.maaendScheduleTimes = maaendScheduleTimes
+        self.maaRandomLaunch = maaRandomLaunch
+        self.maaendRandomLaunch = maaendRandomLaunch
         self.instanceSchedules = instanceSchedules
         self.instances = instances
         self.maaSchedule = maaSchedule
@@ -399,6 +405,10 @@ struct SettingsView: View {
                 Button("写入 MAA 定时…") { actions.syncMAA() }
                     .disabled(model.scheduleTimes.isEmpty)
             }
+            Toggle("随机拉起", isOn: $model.maaRandomLaunch)
+            Text("开启后每个定时点当天在前后 30 分钟内随机时间执行（如 07:00 → 06:30–07:30），多个定时点各自独立随机。随机时间会在 MAA 未运行时自动写入 MAA 定时；关闭则按固定时间执行。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
             HStack {
                 Text("MAA 当前定时")
                 Spacer()
@@ -502,6 +512,13 @@ struct SettingsView: View {
                 Spacer()
                 Button("测试唤醒屏幕") { actions.testWake() }
             }
+            Toggle("随机拉起", isOn: $model.maaendRandomLaunch)
+                .disabled(model.maaendStartMode == "monitor")
+            Text(model.maaendStartMode == "monitor"
+                 ? "“只监控”模式不负责拉起，随机拉起不可用。"
+                 : "开启后每个定时点当天在前后 30 分钟内随机时间执行，多个定时点各自独立随机。“到点直接触发”由 Notify 直接触发；“到点前拉起”会在 MaaEnd 空闲时自动把随机时间同步到 MaaEnd。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
             Text("时间按实例分别保存；切换实例会自动带出对应时间。定时由 Notify 直接触发，不需要同步到 MaaEnd。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)

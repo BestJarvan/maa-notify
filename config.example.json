@@ -28,7 +28,8 @@
     "fallback_times": [
       "07:02",
       "19:01"
-    ]
+    ],
+    "random_launch": false
   },
   "maaend": {
     "app_path": "/Applications/MaaEnd.app",
@@ -43,6 +44,7 @@
       "07:05"
     ],
     "fallback_times": [],
+    "random_launch": false,
     "include_closedown": true,
     "close_game_fallback": true,
     "game_process_pattern": "~/Library/Containers/io.playcover.PlayCover/Applications/com.hypergryph.endfield.app",

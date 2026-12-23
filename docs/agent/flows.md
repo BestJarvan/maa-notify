@@ -3,7 +3,7 @@
 > 何时读：改状态机、启动流程、更新提醒，或排查某次运行为什么没有判对时。
 > 什么时候不用读：只改界面/文档，或只查某个具体符号时。
 > 关键词：单实例、MirrorEngine、GuiTail、Run、TaskState、_finalize、handled_slots、pending_restart、更新提醒、startWatcher、Sparkle。
-> 最后核对版本：1.2.5（2026-12-21）
+> 最后核对版本：1.3.0（2026-12-21）
 
 ### 5.1 菜单栏 App 启动
 
@@ -52,3 +52,24 @@ gui.log「发现新版本：vX」
   “刚自动退出又被重启”打架；
 - 菜单栏面板不提供手动「重启 MAA」按钮；设置窗口的定时同步流程可能按用户确认
   重启 MAA，CLI `restart-maa` 用于明确的排查或运维操作。
+
+### 5.4 随机拉起（1.3.0）
+
+```text
+maa.random_launch / maaend.random_launch == true
+  → 每 tick _update_effective_schedule：
+      生效定时 = apply_random_launch(基准, 当日, ±30min 种子偏移)
+      MAA / MaaEnd launch：已写入/同步成功前，沿用 state 里上次存储值
+  → MAA：_check_random_schedule_write（每 5 分钟重试）
+      MAA 未运行 → write_maa_schedule(当日随机, restart=False)
+      关闭开关 → 写回基准并清除 random_base_schedule
+  → MaaEnd launch：_check_random_schedule_sync
+      MaaEnd 未运行 → sync_maaend_schedule(当日随机, restart=False)
+  → MaaEnd direct：不写外部配置，_check_direct_trigger 按生效 slot 触发
+  → 唤醒/保活、游戏预启动、自动拉起、漏跑判定、_slot_for_event 全部用生效定时
+```
+
+- 偏移种子 = `日期|项目|HH:MM`，当日稳定、重启不重掷；跨午夜钳制到当天；
+- 多个定时点各自独立随机，生效列表排序去重；`_slot_for_event` 取最近未处理 slot；
+- 基准快照 `random_base_schedule` 防止“随机值再随机”漂移；
+- dry-run 不写入 MAA / MXU；monitor 模式开关视为关闭。

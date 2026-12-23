@@ -439,6 +439,7 @@ class TestTaskMapping(unittest.TestCase):
             ev("2026-11-23 07:10:41", "开始任务：刷理智"),
             ev("2026-11-23 07:11:01", "任务出错：刷理智"),
             ev("2026-11-23 07:11:02", "开始任务：刷理智"),
+            ev("2026-11-23 07:12:00", "开始行动1次，-21理智 理智：4/208"),
             ev("2026-11-23 07:38:40", "完成任务：刷理智 理智：4/208"),
             ev("2026-11-23 07:38:41", "开始任务：收取信用及购物"),
             ev("2026-11-23 07:39:00", "完成任务：收取信用及购物"),
@@ -468,6 +469,7 @@ class TestTaskMapping(unittest.TestCase):
             ev("2026-11-23 07:10:41", "开始任务：刷理智"),
             ev("2026-11-23 07:11:01", "任务出错：刷理智"),
             ev("2026-11-23 07:11:02", "开始任务：刷理智"),
+            ev("2026-11-23 07:12:00", "开始行动1次，-21理智 理智：4/208"),
             ev("2026-11-23 07:38:40", "完成任务：刷理智"),
             ev("2026-11-23 07:38:41", "任务已全部完成！"),
         ]:
@@ -476,6 +478,25 @@ class TestTaskMapping(unittest.TestCase):
         self.assertEqual(task.state, "completed")
         self.assertTrue(task.had_error)
         self.assertEqual(len(task.attempts), 2)
+        self.assertEqual(run.classify(), "success")
+
+    def test_fight_completed_without_battle_is_not_success(self):
+        expected = [mn.ExpectedTask("fight", "刷理智", "刷理智（PR-C-1）", "PR-C-1")]
+        run = mn.Run.create("2026-12-23T12:06", dt("2026-12-23 12:06"), expected)
+        run.handle_event(ev("2026-12-23 12:19:58", "开始任务：刷理智"))
+        run.handle_event(ev("2026-12-23 12:20:57", "完成任务：刷理智 理智：0/208"))
+        self.assertEqual(run.tasks[0].state, "error")
+        self.assertIn("未实际作战", run.tasks[0].reason)
+        self.assertEqual(run.classify(), "failed")
+        self.assertEqual(run.counts()["completed"], 0)
+
+    def test_fight_completed_after_battle_stays_completed(self):
+        expected = [mn.ExpectedTask("fight", "刷理智", "刷理智（1-7）", "1-7")]
+        run = mn.Run.create("2026-12-23T12:06", dt("2026-12-23 12:06"), expected)
+        run.handle_event(ev("2026-12-23 12:19:58", "开始任务：刷理智"))
+        run.handle_event(ev("2026-12-23 12:20:10", "开始行动1次，-21理智 理智：4/208"))
+        run.handle_event(ev("2026-12-23 12:20:57", "完成任务：刷理智 理智：4/208"))
+        self.assertEqual(run.tasks[0].state, "completed")
         self.assertEqual(run.classify(), "success")
 
     def test_all_tasks_error_is_failed_not_success(self):
@@ -543,6 +564,76 @@ class TestFailureModes(unittest.TestCase):
         self.assertEqual(run.classify(), "cancelled")
 
 
+class TestStageClosedReason(unittest.TestCase):
+    """MAA 关卡未开放时的失败原因与飞书文案。"""
+
+    def setUp(self):
+        tmp = Path(tempfile.mkdtemp(prefix="maa-stage-closed-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        log = tmp / "asst.log"
+        lines = [
+            "[2026-12-23 12:19:56.000][ERR][Px1][Tx1] "
+            "init_count medicine reduce icon analyze failed"
+        ]
+        for index in range(6):
+            lines.append(
+                '[2026-12-23 12:20:%02d.000][INF][Px1][Tx1] '
+                '{"class":"asst::ProcessTask","cur_task":"PR-A-1@StagePR-A",'
+                '"details":{"cur_retry":%d,"retry_times":20,'
+                '"to_be_recognized":["PR-A-1@Stage"]}}'
+                % (10 + index, index)
+            )
+        log.write_text("\n".join(lines), encoding="utf-8")
+        self.log = log
+        self.cfg = mn.deep_merge(mn.DEFAULT_CONFIG, {})
+        self.cfg["maa"]["asst_log"] = str(log)
+        self.cfg["maa"]["asst_bak_log"] = str(tmp / "missing.log")
+        self.cfg["feishu"]["webhook"] = "https://example.invalid/hook"
+        self.ts = dt("2026-12-23 12:20:23")
+
+    def test_retry_loop_beats_stale_medicine_error(self):
+        finder = mn.ReasonFinder(self.cfg)
+        self.assertEqual(finder.find(self.ts), mn.UNKNOWN_REASON)
+        self.assertEqual(finder.find(self.ts, "PR-A-1"), mn.STAGE_CLOSED_REASON)
+
+    def test_known_error_label_still_wins(self):
+        with self.log.open("a", encoding="utf-8") as fh:
+            fh.write(
+                "\n[2026-12-23 12:20:20.000][ERR][Px1][Tx1] "
+                "Sub error and not ignored StageResource"
+            )
+        finder = mn.ReasonFinder(self.cfg)
+        self.assertEqual(finder.find(self.ts, "PR-A-1"), "关卡识别失败")
+
+    def test_run_passes_fight_stage_to_reason_finder(self):
+        finder = mock.Mock()
+        finder.find.return_value = mn.STAGE_CLOSED_REASON
+        run = mn.Run.create(
+            "2026-12-23T12:06", dt("2026-12-23 12:06"), expected_fight_twice()
+        )
+        run.handle_event(ev("2026-12-23 12:14:15", "开始任务：刷理智"), finder)
+        run.handle_event(ev("2026-12-23 12:20:23", "任务出错：刷理智"), finder)
+        finder.find.assert_called_once_with(self.ts, "PR-A-1")
+        self.assertEqual(run.tasks[2].reason, mn.STAGE_CLOSED_REASON)
+
+    def test_card_and_text_mention_closed_stage(self):
+        run = mn.Run.create(
+            "2026-12-23T12:06", dt("2026-12-23 12:06"), expected_fight_twice()
+        )
+        run.tasks[2].begin(dt("2026-12-23 12:14:15"))
+        run.tasks[2].fail(self.ts, mn.STAGE_CLOSED_REASON)
+        run.status = "partial"
+        run.end_time = dt("2026-12-23 12:22:08")
+        report = mn.build_report(run, self.cfg)
+        content = mn.build_feishu_payload(report, self.cfg)["card"]["elements"][0][
+            "text"
+        ]["content"]
+        self.assertIn("刷理智（PR-A-1）：关卡今日未开放", content)
+        self.assertIn("**提示**", content)
+        self.assertIn("备选关卡", content)
+        self.assertIn("提示：", mn.build_text_report(report))
+
+
 class TestReportAndCard(unittest.TestCase):
     def cfg(self):
         cfg = mn.deep_merge(mn.DEFAULT_CONFIG, {})
@@ -587,12 +678,16 @@ class TestReportAndCard(unittest.TestCase):
         report = mn.build_report(run, self.cfg())
         text = mn.build_text_report(report)
         state_line = next(line for line in text.splitlines() if "开始唤醒" in line)
+        self.assertTrue(state_line.startswith("⏭️"))
         self.assertIn("任务跳过", state_line)
         self.assertNotIn("0s", state_line)
+        self.assertIn("（含 1 个跳过）", text)
         payload = mn.build_feishu_payload(report, self.cfg())
         content = payload["card"]["elements"][0]["text"]["content"]
         state_line = next(line for line in content.splitlines() if "开始唤醒" in line)
+        self.assertTrue(state_line.startswith("⏭️"))
         self.assertIn("任务跳过", state_line)
+        self.assertIn("（含 1 个跳过）", content)
 
     def test_zero_duration_is_shown(self):
         """0 秒任务（如协议空间按周期跳过）也要显示耗时，不能静默省略。"""
@@ -610,6 +705,50 @@ class TestReportAndCard(unittest.TestCase):
         self.assertIn("0s", mn.build_text_report(report))
         payload = mn.build_feishu_payload(report, self.cfg())
         self.assertIn("0s", payload["card"]["elements"][0]["text"]["content"])
+
+    def test_card_copy_labels_are_clear(self):
+        run = mn.Run.create(
+            "2026-12-23T12:06", dt("2026-12-23 12:06"), expected_fight_twice()
+        )
+        for task in run.tasks:
+            task.begin(dt("2026-12-23 12:06"))
+            task.complete(dt("2026-12-23 12:07"))
+        run.tasks[2].state = "error"
+        run.tasks[2].reason = "关卡识别失败"
+        run.sanity_start = "125/208"
+        run.sanity_end = "0/208"
+        run.status = "partial"
+        run.end_time = dt("2026-12-23 12:22")
+        report = mn.build_report(run, self.cfg())
+        content = mn.build_feishu_payload(report, self.cfg())["card"]["elements"][0][
+            "text"
+        ]["content"]
+        self.assertIn("**运行时段**", content)
+        self.assertIn("**理智**：开始 125/208 → 结束 0/208", content)
+        self.assertNotIn("**失败任务**", content)
+        self.assertNotIn("**未执行**", content)
+        self.assertIn("部分任务未完成", mn.report_headline(report))
+        self.assertEqual(mn.STATUS_META["timeout"][1], "运行超时")
+
+    def test_optional_failure_is_called_out(self):
+        run = mn.Run.create(
+            "2026-12-23T12:06",
+            dt("2026-12-23 12:06"),
+            expected_fight_twice(),
+            optional_labels=["刷理智（PR-A-1）"],
+        )
+        for task in run.tasks:
+            task.begin(dt("2026-12-23 12:06"))
+            task.complete(dt("2026-12-23 12:07"))
+        run.tasks[2].state = "error"
+        run.tasks[2].reason = "关卡识别失败"
+        run.status = "success"
+        run.end_time = dt("2026-12-23 12:22")
+        report = mn.build_report(run, self.cfg())
+        content = mn.build_feishu_payload(report, self.cfg())["card"]["elements"][0][
+            "text"
+        ]["content"]
+        self.assertIn("**可选任务失败**：刷理智（PR-A-1）", content)
 
 
 class TestAutoStartWindow(unittest.TestCase):
