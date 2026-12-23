@@ -672,6 +672,29 @@ class TestCloseGameFallback(MaaEndWatcherFixture):
         self.assertIn("兜底结束进程", mn.build_text_report(report))
 
 
+class TestMaaEndReasonText(unittest.TestCase):
+    def test_unknown_reason_is_not_raw_core_error(self):
+        watcher = SimpleNamespace(
+            last_core_error=(
+                datetime.now(),
+                "error handling loop detected [node.name=ProtocolSpaceFightStartSuccess]",
+            )
+        )
+        reason = mn.MaaEndWatcher._reason_text(watcher, "", datetime.now())
+        self.assertEqual(reason, mn.UNKNOWN_REASON)
+
+    def test_known_reasons_keep_their_labels(self):
+        watcher = SimpleNamespace(last_core_error=None)
+        now = datetime.now()
+        self.assertEqual(
+            mn.MaaEndWatcher._reason_text(watcher, "recognition_timeout", now),
+            "图像识别超时",
+        )
+        self.assertEqual(
+            mn.MaaEndWatcher._reason_text(watcher, "unknown", now), mn.UNKNOWN_REASON
+        )
+
+
 class TestMaaEndAutoControl(MaaEndWatcherFixture):
     def test_open_maa_arguments(self):
         watcher = self.make_watcher()

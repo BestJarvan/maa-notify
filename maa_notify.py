@@ -140,10 +140,10 @@ TASK_KEY_BY_ALIAS: Dict[str, str] = {
 
 STATUS_META: Dict[str, Tuple[str, str, str]] = {
     "success": ("✅", "运行成功", "green"),
-    "partial": ("⚠️", "部分任务失败", "orange"),
+    "partial": ("⚠️", "部分任务未完成", "orange"),
     "failed": ("❌", "运行失败", "red"),
     "cancelled": ("🛑", "已取消", "grey"),
-    "timeout": ("⏳", "超时/卡死", "red"),
+    "timeout": ("⏳", "运行超时", "red"),
     "missed": ("❓", "未检测到运行", "grey"),
 }
 
@@ -159,6 +159,14 @@ REASON_PATTERNS: List[Tuple[str, str]] = [
     ("TLS", "网络/TLS 错误"),
     ("Timeout", "连接超时"),
 ]
+
+STAGE_CLOSED_REASON = "关卡今日未开放"
+STAGE_CLOSED_HINT = (
+    "可在 MAA「理智作战 → 高级设置」里启用「备选关卡」，"
+    "或按开放日设置「周计划」。"
+)
+UNKNOWN_REASON = "未识别到具体原因（详见日志）"
+NO_BATTLE_REASON = "未实际作战"
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "projects": ["maa"],
@@ -2696,32 +2704,60 @@ class ReasonFinder:
         self.asst = expand_path(cfg["maa"]["asst_log"])
         self.asst_bak = expand_path(cfg["maa"]["asst_bak_log"])
 
-    def find(self, ts: datetime) -> str:
+    def find(self, ts: datetime, stage: str = "") -> str:
         candidates: List[Tuple[datetime, str]] = []
+        stage_retries = 0
+        stage_name = (stage or "").strip()
+        window_start = ts - timedelta(seconds=45)
         for path in (self.asst, self.asst_bak):
             for line in read_tail_lines(path):
                 match = ASST_ERR_RE.match(line)
-                if not match:
+                if match:
+                    try:
+                        line_ts = datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S")
+                    except ValueError:
+                        continue
+                    delta = (ts - line_ts).total_seconds()
+                    if -2 <= delta <= 30:
+                        candidates.append((line_ts, match.group(2).strip()))
+                    continue
+                if (
+                    not stage_name
+                    or "to_be_recognized" not in line
+                    or (stage_name + "@") not in line
+                    or not line.startswith("[")
+                ):
                     continue
                 try:
-                    line_ts = datetime.strptime(match.group(1), "%Y-%m-%d %H:%M:%S")
+                    line_ts = datetime.strptime(line[1:20], "%Y-%m-%d %H:%M:%S")
                 except ValueError:
                     continue
-                delta = (ts - line_ts).total_seconds()
-                if -2 <= delta <= 30:
-                    candidates.append((line_ts, match.group(2).strip()))
-        if not candidates:
-            return ""
-        candidates.sort(key=lambda item: item[0])
-        raw = candidates[-1][1]
-        for needle, label in REASON_PATTERNS:
-            if needle.lower() in raw.lower():
-                return label
-        raw = re.sub(r"^Sub error and not ignored\s+", "", raw)
-        raw = raw.strip()
-        if len(raw) > 100:
-            raw = raw[:97] + "..."
-        return raw or "任务出错"
+                if window_start <= line_ts <= ts:
+                    stage_retries += 1
+
+        reason = ""
+        matched_pattern = False
+        if candidates:
+            candidates.sort(key=lambda item: item[0])
+            raw = candidates[-1][1]
+            reason = ""
+            for needle, label in REASON_PATTERNS:
+                if needle.lower() in raw.lower():
+                    reason = label
+                    matched_pattern = True
+                    break
+            if not reason:
+                # 原始 [ERR] 多是 MAA 内部调试文本（OCR 失败、节点名等），
+                # 不适合直接推给用户；日志仍在，可另行排查。
+                log.info("MAA 失败原因未识别，原始错误：%s", raw[:200])
+                reason = UNKNOWN_REASON
+
+        # 关卡未开放时 MAA 不会打出专门的错误行：只会在关卡页反复尝试
+        # 识别 PR-A-1@Stage / 滑动找 StagePR-A，重试耗尽后直接 TaskChainError。
+        # 此时最后一条 [ERR] 很可能是上一个任务留下的药量识别错误，不能当原因。
+        if stage_retries >= 5 and not matched_pattern:
+            return STAGE_CLOSED_REASON
+        return reason
 
 
 def find_failure_screenshot(cfg: Dict[str, Any], ts: datetime) -> str:
@@ -2796,6 +2832,10 @@ class TaskState:
     end: Optional[datetime] = None
     reason: str = ""
     skipped: bool = False  # 按执行周期跳过（0 秒完成）
+    # 刷理智是否真的出现了“开始行动”。MAA 在理智不足时也会把 Fight
+    # 任务标成完成（TaskChainCompleted），但整个任务一次战斗都没打。
+    # 默认 True 兼容旧状态文件：没有这个字段的历史记录不做空跑判定。
+    battle_started: bool = True
 
     @property
     def had_error(self) -> bool:
@@ -2807,6 +2847,7 @@ class TaskState:
         self.end = None
         self.reason = ""
         self.skipped = False
+        self.battle_started = False
         self.attempts.append(Attempt(start=ts))
 
     def complete(self, ts: datetime) -> None:
@@ -2853,6 +2894,7 @@ class TaskState:
             "end": iso(self.end),
             "reason": self.reason,
             "skipped": self.skipped,
+            "battle_started": self.battle_started,
         }
 
     @classmethod
@@ -2870,6 +2912,7 @@ class TaskState:
             end=parse_iso(data.get("end")),
             reason=data.get("reason", ""),
             skipped=bool(data.get("skipped", False)),
+            battle_started=bool(data.get("battle_started", True)),
         )
 
 
@@ -2974,7 +3017,12 @@ class Run:
             # "完成任务：访问好友" 这类子任务，没有对应的顶层实例，忽略。
             return
         running.sort(key=lambda item: item.start or ts)
-        running[0].complete(ts)
+        task = running[0]
+        task.complete(ts)
+        if task.key == "fight" and not task.battle_started:
+            # MAA 把“理智不足、没打一场就退出”也上报为 TaskChainCompleted。
+            # 这种空完成不能算成功，否则报告的完成数会虚高。
+            task.fail(ts, NO_BATTLE_REASON)
 
     def _error_task(self, label: str, ts: datetime, reason: str) -> None:
         _, base_label = normalize_label(label)
@@ -2986,7 +3034,7 @@ class Run:
         if not running:
             return
         running.sort(key=lambda item: item.start or ts)
-        running[0].fail(ts, reason or "任务出错")
+        running[0].fail(ts, reason or UNKNOWN_REASON)
         self.failure_times.append(ts)
 
     def _tasks_for_entry(self, entry: str) -> List["TaskState"]:
@@ -3033,7 +3081,7 @@ class Run:
         if not running:
             return
         running.sort(key=lambda item: item.start or ts)
-        running[0].fail(ts, reason or "任务出错")
+        running[0].fail(ts, reason or UNKNOWN_REASON)
         self.failure_times.append(ts)
 
     def all_expected_done(self) -> bool:
@@ -3059,6 +3107,14 @@ class Run:
 
         if message.startswith("正在连接") or message.startswith("正在运行中"):
             return
+        if message.startswith("开始行动"):
+            # “开始行动1~6次，-126理智 理智：135/208” 这类 info 行是
+            # 真正进入战斗的信号；只给当前正在跑的刷理智任务打标。
+            for item in reversed(self.tasks):
+                if item.key == "fight" and item.state == "running":
+                    item.battle_started = True
+                    break
+            return
         if message.startswith("开始任务："):
             self._start_task(event_label(message, "开始任务："), ts)
             return
@@ -3067,7 +3123,18 @@ class Run:
             return
         if message.startswith("任务出错："):
             label = event_label(message, "任务出错：")
-            reason = reason_finder.find(ts) if reason_finder else ""
+            stage = ""
+            if reason_finder:
+                _, base_label = normalize_label(label)
+                running = [
+                    item
+                    for item in self.tasks
+                    if item.base_label == base_label and item.state == "running"
+                ]
+                if running:
+                    running.sort(key=lambda item: item.start or ts)
+                    stage = running[0].detail
+            reason = reason_finder.find(ts, stage) if reason_finder else ""
             self._error_task(label, ts, reason)
             return
         if message.startswith("任务已全部完成"):
@@ -3309,6 +3376,8 @@ def build_report(
 
 
 def task_icon(item: Dict[str, Any]) -> str:
+    if item.get("skipped"):
+        return "⏭️"
     if item["state"] == "completed":
         return "⚠️" if item["had_error"] else "✅"
     if item["state"] == "error":
@@ -3320,6 +3389,34 @@ def task_icon(item: Dict[str, Any]) -> str:
     return "•"
 
 
+def stage_closed_hint(report: Dict[str, Any]) -> str:
+    """有任务因为关卡未开放失败时，返回给用户的处理建议。"""
+    for item in report.get("tasks", []):
+        if item.get("state") == "error" and item.get("reason") == STAGE_CLOSED_REASON:
+            return STAGE_CLOSED_HINT
+    return ""
+
+
+def format_sanity(value: str) -> str:
+    """把“125/208 → 0/208”补成有起止标签的文案。"""
+    if " → " in value:
+        start, end = value.split(" → ", 1)
+        return "开始 %s → 结束 %s" % (start, end)
+    return value
+
+
+def optional_failed_displays(report: Dict[str, Any]) -> List[str]:
+    return [
+        item["display"]
+        for item in report.get("tasks", [])
+        if item.get("state") == "error" and item.get("optional")
+    ]
+
+
+def skipped_task_count(report: Dict[str, Any]) -> int:
+    return sum(1 for item in report.get("tasks", []) if item.get("skipped"))
+
+
 def report_to_text(report: Dict[str, Any]) -> str:
     icon, title, _ = STATUS_META.get(report["status"], ("•", report["status"], "grey"))
     name = report.get("project_name") or "MAA"
@@ -3329,17 +3426,21 @@ def report_to_text(report: Dict[str, Any]) -> str:
     else:
         lines = ["%s %s %s %s" % (icon, name, report["slot"], title)]
     lines.append(
-        "%s – %s（%s）"
+        "运行时段：%s – %s（%s）"
         % (report["start_clock"], report["end_clock"], fmt_duration(report["duration_seconds"]))
     )
     counts = report["counts"]
-    lines.append("任务：%d/%d 完成" % (counts["completed"], counts["total"]))
+    count_line = "任务：%d/%d 完成" % (counts["completed"], counts["total"])
+    skipped = skipped_task_count(report)
+    if skipped:
+        count_line += "（含 %d 个跳过）" % skipped
+    lines.append(count_line)
     for item in report["tasks"]:
         if not item["expected"] and item["state"] != "error":
             continue
         line = "%s %s" % (task_icon(item), item["display"])
         if item["state"] == "error":
-            line += "：%s" % (item["reason"] or "任务出错")
+            line += "：%s" % (item["reason"] or UNKNOWN_REASON)
         elif item["state"] == "pending":
             line += "：未执行"
         elif item["state"] == "running":
@@ -3349,16 +3450,22 @@ def report_to_text(report: Dict[str, Any]) -> str:
         elif item["duration_seconds"] is not None:
             line += "　%s" % fmt_duration(item["duration_seconds"])
         lines.append(line)
+    optional_failed = optional_failed_displays(report)
+    if optional_failed:
+        lines.append("可选任务失败：%s" % "、".join(optional_failed))
     if report.get("start_failed_reason"):
         lines.append("原因：%s" % report["start_failed_reason"])
     if report.get("interrupted_reason"):
         lines.append("中断：%s" % report["interrupted_reason"])
     if report.get("close_game_fallback") == "closed":
-        lines.append("收尾：MaaEnd 未真正关闭游戏，已兜底结束进程")
+        lines.append("收尾：关闭游戏任务已完成，但游戏进程仍在，已兜底结束进程")
     elif report.get("close_game_fallback") == "failed":
-        lines.append("收尾：兜底关闭游戏失败，游戏可能仍在运行")
+        lines.append("收尾：兜底关闭游戏失败，游戏进程可能仍在运行")
     if report["sanity"]:
-        lines.append("理智：%s" % report["sanity"])
+        lines.append("理智：%s" % format_sanity(report["sanity"]))
+    hint = stage_closed_hint(report)
+    if hint:
+        lines.append("提示：%s" % hint)
     return "\n".join(lines)
 
 
@@ -3597,17 +3704,22 @@ def build_feishu_payload(report: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[st
 
         if report["status"] == "missed":
             missed = report.get("missed_body") or "没有检测到 MAA 运行日志。"
-            content = "**时间**：%s\n**原因**：%s" % (report["slot"], missed)
+            content = "**计划时间**：%s\n**原因**：%s" % (report["slot"], missed)
         else:
             lines = [
-                "**时间**：%s – %s（%s）"
+                "**运行时段**：%s – %s（%s）"
                 % (
                     report["start_clock"],
                     report["end_clock"],
                     fmt_duration(report["duration_seconds"]),
                 ),
                 "**任务**：%d/%d 完成"
-                % (report["counts"]["completed"], report["counts"]["total"]),
+                % (report["counts"]["completed"], report["counts"]["total"])
+                + (
+                    "（含 %d 个跳过）" % skipped_task_count(report)
+                    if skipped_task_count(report)
+                    else ""
+                ),
                 "",
             ]
             for item in report["tasks"]:
@@ -3615,7 +3727,7 @@ def build_feishu_payload(report: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[st
                     continue
                 line = "%s %s" % (task_icon(item), item["display"])
                 if item["state"] == "error":
-                    line += "：%s" % (item["reason"] or "任务出错")
+                    line += "：%s" % (item["reason"] or UNKNOWN_REASON)
                 elif item["state"] == "pending":
                     line += "：未执行"
                 elif item["state"] == "running":
@@ -3626,11 +3738,13 @@ def build_feishu_payload(report: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[st
                     line += "　%s" % fmt_duration(item["duration_seconds"])
                 lines.append(line)
 
-            if report.get("failed_displays"):
+            optional_failed = optional_failed_displays(report)
+            if optional_failed:
+                lines.append("**可选任务失败**：%s" % "、".join(optional_failed))
+            hint = stage_closed_hint(report)
+            if hint:
                 lines.append("")
-                lines.append("**失败任务**：%s" % "、".join(report["failed_displays"]))
-            if report.get("not_run_displays"):
-                lines.append("**未执行**：%s" % "、".join(report["not_run_displays"]))
+                lines.append("**提示**：%s" % hint)
             if report.get("retried_displays"):
                 lines.append("**重试后成功**：%s" % "、".join(report["retried_displays"]))
             if report.get("start_failed_reason"):
@@ -3640,11 +3754,11 @@ def build_feishu_payload(report: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[st
             if report.get("timed_out"):
                 lines.append("**超时**：运行超过限制仍未结束")
             if report.get("close_game_fallback") == "closed":
-                lines.append("**收尾**：MaaEnd 未真正关闭游戏，已兜底结束进程")
+                lines.append("**收尾**：关闭游戏任务已完成，但游戏进程仍在，已兜底结束进程")
             elif report.get("close_game_fallback") == "failed":
-                lines.append("**收尾**：兜底关闭游戏失败，游戏可能仍在运行")
+                lines.append("**收尾**：兜底关闭游戏失败，游戏进程可能仍在运行")
             if report.get("sanity"):
-                lines.append("**理智**：%s" % report["sanity"])
+                lines.append("**理智**：%s" % format_sanity(report["sanity"]))
             if report.get("failure_screenshot"):
                 lines.append("**失败截图**：%s" % report["failure_screenshot"])
             content = "\n".join(lines)
@@ -5756,7 +5870,7 @@ class MaaEndWatcher(Watcher):
             "recognition_timeout": "图像识别超时",
             "action_failed": "任务动作失败",
             "cancelled": "任务被取消",
-            "unknown": "任务出错",
+            "unknown": UNKNOWN_REASON,
         }
         text = mapping.get(raw, "")
         if text:
@@ -5767,8 +5881,8 @@ class MaaEndWatcher(Watcher):
                 for needle, label in REASON_PATTERNS:
                     if needle.lower() in message.lower():
                         return label
-                return message[:100]
-        return "任务出错"
+                log.info("终末地失败原因未识别，原始错误：%s", message[:200])
+        return UNKNOWN_REASON
 
     def _check_all_done(self, ts: datetime) -> None:
         run = self.active
